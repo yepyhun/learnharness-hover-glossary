@@ -68,6 +68,8 @@ export async function activate(
 	const viewListeners = new Set<() => void>();
 	const localLookupCooldown = new Map<string, number>();
 	let activeSurface: PluginWidgetHandle<PluginSurfaceProps> | null = null;
+	let selectionActionHandle: (() => void) | null = null;
+	let registeredSelectionLabel: string | null = null;
 	let disposed = false;
 
 	const notifyViews = () => {
@@ -89,6 +91,7 @@ export async function activate(
 			entriesBySlug.set(item.slug, item);
 		}
 		matcher = createGlossaryMatcher(entriesList);
+		syncSelectionAction(currentLabels.addToGlossary);
 		ctx.refreshInlineDecorators();
 		notifyViews();
 	};
@@ -211,11 +214,22 @@ export async function activate(
 		}),
 	);
 
-	// 2. SelectionToolbar "+ Glossary" action
-	unregisters.push(
-		ctx.registerSelectionAction({
+	// 2. SelectionToolbar "+ Glossary" action (dynamically synced with labels.addToGlossary)
+	const syncSelectionAction = (label: string) => {
+		if (disposed || ctx.signal.aborted) return;
+		if (selectionActionHandle && registeredSelectionLabel === label) return;
+		if (selectionActionHandle) {
+			try {
+				selectionActionHandle();
+			} catch {
+				// best-effort unregister before re-registering with updated label
+			}
+			selectionActionHandle = null;
+			registeredSelectionLabel = null;
+		}
+		selectionActionHandle = ctx.registerSelectionAction({
 			id: "add-to-glossary",
-			label: "+ Glossary",
+			label,
 			ariaLabel: "Add selected text to Hover Glossary",
 			icon: GLOSSARY_ICON_SVG,
 			when(selCtx) {
@@ -240,8 +254,10 @@ export async function activate(
 				}
 				return true;
 			},
-		}),
-	);
+		});
+		registeredSelectionLabel = label;
+	};
+	syncSelectionAction(currentLabels.addToGlossary);
 
 	// 3. Sidebar Overview View + Sidebar Launcher Action
 	unregisters.push(
@@ -310,6 +326,15 @@ export async function activate(
 		tooltip.dispose();
 		activeSurface?.dispose();
 		activeSurface = null;
+		if (selectionActionHandle) {
+			try {
+				selectionActionHandle();
+			} catch {
+				// best-effort cleanup
+			}
+			selectionActionHandle = null;
+			registeredSelectionLabel = null;
+		}
 		viewListeners.clear();
 		for (let i = unregisters.length - 1; i >= 0; i--) {
 			try {

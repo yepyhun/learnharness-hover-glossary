@@ -31,6 +31,7 @@ Create `<plugin-data-dir>/locale.json` (next to `glossary.json`) with any subset
   "mute": "Mute",
   "unmute": "Unmute",
   "alreadyKnow": "Already know (mute)",
+  "muted": "Muted",
   "lookedUpCount": "Looked up {count}x",
   "summaryHeading": "Summary",
   "detailedNotesHeading": "Detailed Notes",
@@ -47,6 +48,7 @@ Create `<plugin-data-dir>/locale.json` (next to `glossary.json`) with any subset
   "filterAll": "All",
   "filterMuted": "Muted",
   "allCourses": "All courses",
+  "addToGlossary": "+ Glossary",
   "openSourceChat": "Open source chat",
   "openChat": "Open chat",
   "emptyState": "No concepts yet. Study a session or add your first concept."

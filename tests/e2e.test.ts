@@ -1266,3 +1266,85 @@ test("ESCAPED-to-trap: host topic validation rejects colon topics, + Glossary ca
 		});
 	});
 });
+
+test("E2E backend: glossary.index RPC returns valid <dataDir>/locale.json overrides and ignores unknown keys", async () => {
+	await withTempDir(async (dir) => {
+		const dataDir = path.join(dir, "plugin-data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const localePath = path.join(dataDir, "locale.json");
+		fs.writeFileSync(
+			localePath,
+			JSON.stringify({
+				askAboutIt: "Ask tutor",
+				addToGlossary: "+ Save term",
+				detailedNotesHeading: "Full Notes",
+				unknownExtraKey: "must-be-dropped",
+			}),
+			"utf8",
+		);
+
+		const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const controller = new AbortController();
+		const backendCtx: PluginBackendContext = {
+			manifest: {
+				apiVersion: 1,
+				id: "concept-glossary",
+				name: "Hover Glossary",
+				version: "1.0.0",
+				minAppVersion: "0.8.0",
+			},
+			directory: dir,
+			dataDirectory: dataDir,
+			signal: controller.signal,
+			cleanup: () => undefined,
+			handle: (op, handler) => {
+				handlers.set(op, handler);
+				return () => handlers.delete(op);
+			},
+			registerTools: () => () => undefined,
+			registerInstructions: () => () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "low" },
+					slots: {},
+					providers: [],
+				}),
+				complete: async () => {
+					throw new Error("not used");
+				},
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		};
+
+		const disposeBackend = await activateBackend(backendCtx);
+		const indexHandler = handlers.get("glossary.index")!;
+		const res = (await indexHandler(undefined)) as {
+			labels?: Record<string, string>;
+		};
+		assert.deepEqual(res.labels, {
+			askAboutIt: "Ask tutor",
+			addToGlossary: "+ Save term",
+			detailedNotesHeading: "Full Notes",
+		});
+		assert.equal("unknownExtraKey" in (res.labels ?? {}), false);
+
+		// Corrupt locale.json fails closed (omits labels cleanly)
+		fs.writeFileSync(localePath, "{not-valid-json", "utf8");
+		const fallbackRes = (await indexHandler(undefined)) as {
+			labels?: Record<string, string>;
+		};
+		assert.equal(fallbackRes.labels, undefined);
+
+		disposeBackend();
+	});
+});

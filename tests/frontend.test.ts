@@ -64,6 +64,8 @@ interface MockHostHarness {
 	controller: AbortController;
 	decorators: PluginInlineDecorator[];
 	selectionActions: PluginSelectionAction[];
+	selectionActionRegisterCount: number;
+	selectionActionDisposeCount: number;
 	views: Map<string, PluginView>;
 	refreshInlineCount: number;
 	sideChatCalls: Array<{ order: number; opts?: PluginOpenSideChatOptions }>;
@@ -72,6 +74,7 @@ interface MockHostHarness {
 	rpcCalls: Array<{ op: string; input: unknown }>;
 	surfaceContainer: HTMLElement | null;
 	setPathname(p: string): void;
+	setLabels(next?: Partial<GlossaryUiLabels>): void;
 	addEntry(entry: GlossaryEntry): void;
 	emitNotification(topic: string, data?: unknown): void;
 }
@@ -84,6 +87,7 @@ function createMockFrontendHost(options: {
 }): MockHostHarness {
 	const controller = new AbortController();
 	let pathname = options.pathname ?? "/chat/chat-bio-1";
+	let activeLabels: Partial<GlossaryUiLabels> | undefined = options.labels;
 	const decorators: PluginInlineDecorator[] = [];
 	const selectionActions: PluginSelectionAction[] = [];
 	const views = new Map<string, PluginView>();
@@ -101,6 +105,8 @@ function createMockFrontendHost(options: {
 		controller,
 		decorators,
 		selectionActions,
+		selectionActionRegisterCount: 0,
+		selectionActionDisposeCount: 0,
 		views,
 		refreshInlineCount: 0,
 		sideChatCalls,
@@ -110,6 +116,9 @@ function createMockFrontendHost(options: {
 		surfaceContainer: null,
 		setPathname(p: string) {
 			pathname = p;
+		},
+		setLabels(next?: Partial<GlossaryUiLabels>) {
+			activeLabels = next;
 		},
 		addEntry(entry: GlossaryEntry) {
 			entryMap.set(entry.slug, structuredClone(entry));
@@ -164,8 +173,13 @@ function createMockFrontendHost(options: {
 			harness.refreshInlineCount++;
 		},
 		registerSelectionAction: (action) => {
+			harness.selectionActionRegisterCount++;
 			selectionActions.push(action);
+			let unregistered = false;
 			return () => {
+				if (unregistered) return;
+				unregistered = true;
+				harness.selectionActionDisposeCount++;
 				const idx = selectionActions.indexOf(action);
 				if (idx >= 0) selectionActions.splice(idx, 1);
 			};
@@ -218,7 +232,7 @@ function createMockFrontendHost(options: {
 				return {
 					revision: 1,
 					entries: Array.from(entryMap.values()).map(toIndex),
-					...(options.labels ? { labels: options.labels } : {}),
+					...(activeLabels ? { labels: activeLabels } : {}),
 					...(options.loadError ? { loadError: options.loadError } : {}),
 				} as T;
 			}
@@ -1004,5 +1018,57 @@ test("locale.json overrides from glossary.index customize tooltip, detail surfac
 
 		mountCtrl.abort();
 		dispose();
+	});
+});
+
+test("registerSelectionAction tracks labels.addToGlossary across glossary.index updates without churning identical labels", async () => {
+	await withDom(async () => {
+		// 1. Default English label -> single registration, zero churn on identical resync
+		const defaultHost = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const disposeDefault = await activateFrontend(defaultHost.ctx);
+		assert.equal(defaultHost.selectionActions.length, 1);
+		assert.equal(defaultHost.selectionActions[0]!.label, "+ Glossary");
+		assert.equal(defaultHost.selectionActionRegisterCount, 1);
+		assert.equal(defaultHost.selectionActionDisposeCount, 0);
+
+		defaultHost.emitNotification("glossary.updated", { revision: 2, count: 1 });
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(defaultHost.selectionActionRegisterCount, 1, "identical default label must not re-register");
+		assert.equal(defaultHost.selectionActionDisposeCount, 0);
+
+		disposeDefault();
+		assert.equal(defaultHost.selectionActions.length, 0);
+		assert.equal(defaultHost.selectionActionDisposeCount, 1);
+
+		// 2. Overridden labels.addToGlossary -> disposes old handle, re-registers, no churn on identical refresh, updates on change
+		const locHost = createMockFrontendHost({
+			entries: [SAMPLE_COPI],
+			labels: { addToGlossary: "+ Add term" },
+		});
+		const disposeLoc = await activateFrontend(locHost.ctx);
+		assert.equal(locHost.selectionActions.length, 1);
+		assert.equal(locHost.selectionActions[0]!.label, "+ Add term");
+		assert.equal(locHost.selectionActionRegisterCount, 2);
+		assert.equal(locHost.selectionActionDisposeCount, 1);
+
+		// Same label on notification -> no churn
+		locHost.emitNotification("glossary.updated", { revision: 2, count: 1 });
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(locHost.selectionActionRegisterCount, 2, "unchanged override label must not churn");
+		assert.equal(locHost.selectionActionDisposeCount, 1);
+
+		// Changed label on notification -> disposes prior handle & re-registers with new label
+		locHost.setLabels({ addToGlossary: "+ Save term" });
+		locHost.emitNotification("glossary.updated", { revision: 3, count: 1 });
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(locHost.selectionActions.length, 1);
+		assert.equal(locHost.selectionActions[0]!.label, "+ Save term");
+		assert.equal(locHost.selectionActionRegisterCount, 3);
+		assert.equal(locHost.selectionActionDisposeCount, 2);
+
+		// Dispose cleans up active handle with zero leaks
+		disposeLoc();
+		assert.equal(locHost.selectionActions.length, 0);
+		assert.equal(locHost.selectionActionDisposeCount, 3);
 	});
 });
