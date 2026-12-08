@@ -556,3 +556,77 @@ test("leading/trailing stripped symbols in aliases never collapse into unrelated
 		{ key: "phagocytosis", text: "phagocytosis" },
 	]);
 });
+
+test("Unicode sub/superscripts, ionic charges, digit formulas (strictCase false), and Greek hyphenated terms match bidirectionally", () => {
+	// 1. Bidirectional Unicode subscript/superscript <-> ASCII KaTeX matching with exact UTF-16 offsets
+	const subSuperEntries: MatchableEntry[] = [
+		{ slug: "co2-incubator", term: "CO\u2082 incubator", strictCase: false },
+		{ slug: "g0-phase", term: "G\u2080 phase", strictCase: false },
+		{ slug: "h2o", term: "H\u2082O" },
+		{ slug: "ca2-strict", term: "Ca\u00b2\u207a" },
+		{ slug: "h-pump", term: "H\u207a-pump", strictCase: false },
+		{ slug: "ca2-folded", term: "Mg\u00b2\u207a", strictCase: false },
+	];
+
+	const asciiText = "Set CO2 incubator during G0 phase with H2O, Ca2+, Mg2+, and H+-pump activity (not H2O2).";
+	assert.deepEqual(matchedSlices(asciiText, subSuperEntries), [
+		{ key: "co2-incubator", text: "CO2 incubator" },
+		{ key: "g0-phase", text: "G0 phase" },
+		{ key: "h2o", text: "H2O" },
+		{ key: "ca2-strict", text: "Ca2+" },
+		{ key: "ca2-folded", text: "Mg2+" },
+		{ key: "h-pump", text: "H+-pump" },
+	]);
+
+	const unicodeText =
+		"Set CO\u2082 incubator during G\u2080 phase with H\u2082O, Ca\u00b2\u207a, Mg\u00b2\u207a, and H\u207a-pump activity (not H\u2082O\u2082).";
+	assert.deepEqual(matchedSlices(unicodeText, subSuperEntries), [
+		{ key: "co2-incubator", text: "CO\u2082 incubator" },
+		{ key: "g0-phase", text: "G\u2080 phase" },
+		{ key: "h2o", text: "H\u2082O" },
+		{ key: "ca2-strict", text: "Ca\u00b2\u207a" },
+		{ key: "ca2-folded", text: "Mg\u00b2\u207a" },
+		{ key: "h-pump", text: "H\u207a-pump" },
+	]);
+
+	// Reverse direction: ASCII glossary entries match Unicode text
+	const asciiEntries: MatchableEntry[] = [
+		{ slug: "co2-inc-asc", term: "CO2 incubator", strictCase: false },
+		{ slug: "g0-asc", term: "G0-phase", strictCase: false },
+		{ slug: "h2o-asc", term: "H2O" },
+		{ slug: "ca2-asc", term: "Ca2+", strictCase: false },
+		{ slug: "h-pump-asc", term: "H+-pump", strictCase: false },
+	];
+	const reverseText = "CO\u2082 incubator in G\u2080-phase needs H\u2082O, Ca\u00b2\u207a, and H\u207a-pump.";
+	assert.deepEqual(matchedSlices(reverseText, asciiEntries), [
+		{ key: "co2-inc-asc", text: "CO\u2082 incubator" },
+		{ key: "g0-asc", text: "G\u2080-phase" },
+		{ key: "h2o-asc", text: "H\u2082O" },
+		{ key: "ca2-asc", text: "Ca\u00b2\u207a" },
+		{ key: "h-pump-asc", text: "H\u207a-pump" },
+	]);
+
+	// 2. Digit-formula terms (9x2+2, 9x3+0) with strictCase: false & Greek hyphenated terms
+	const formulaAndGreekEntries: MatchableEntry[] = [
+		{ slug: "axoneme-9x2p2", term: "9\u00d72+2", strictCase: false },
+		{ slug: "centriole-9x3p0", term: "9\u00d73+0", strictCase: false },
+		{ slug: "tnf-alpha", term: "TNF-\u03b1" },
+		{ slug: "sa-beta-gal", term: "SA-\u03b2-gal" },
+		{ slug: "beta-oxidation", term: "\u03b2-oxidation", strictCase: false },
+		{ slug: "gamma-tubulin", term: "\u03b3-tubulin", strictCase: false },
+		{ slug: "bad-dotted", term: "foo. bar", strictCase: false },
+		{ slug: "bad-spaced-plus", term: "a + b", strictCase: false },
+	];
+
+	const mixedText =
+		"The 9\u00d72+2 structure and 9\u00d73+0 triplet work with TNF-\u03b1, TNF-\u03b1-s, SA-\u03b2-gal, \u03b2-oxidation, and \u03b3-tubulin (ignore 9\u00d72+2abc, foo. bar, a + b).";
+	assert.deepEqual(matchedSlices(mixedText, formulaAndGreekEntries), [
+		{ key: "axoneme-9x2p2", text: "9\u00d72+2" },
+		{ key: "centriole-9x3p0", text: "9\u00d73+0" },
+		{ key: "tnf-alpha", text: "TNF-\u03b1" },
+		{ key: "tnf-alpha", text: "TNF-\u03b1" },
+		{ key: "sa-beta-gal", text: "SA-\u03b2-gal" },
+		{ key: "beta-oxidation", text: "\u03b2-oxidation" },
+		{ key: "gamma-tubulin", text: "\u03b3-tubulin" },
+	]);
+});

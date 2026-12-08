@@ -216,17 +216,56 @@ export function isForbiddenKey(key: string): boolean {
 }
 
 const NON_ASCII_RE = /[^\x00-\x7f]/;
+const SUB_SUPER_RE = /[\u00b2\u00b3\u00b9\u2070\u2074-\u207b\u2080-\u208b]/g;
+const SUB_SUPER_MAP: Readonly<Record<string, string>> = {
+	"\u2070": "0",
+	"\u00b9": "1",
+	"\u00b2": "2",
+	"\u00b3": "3",
+	"\u2074": "4",
+	"\u2075": "5",
+	"\u2076": "6",
+	"\u2077": "7",
+	"\u2078": "8",
+	"\u2079": "9",
+	"\u207a": "+",
+	"\u207b": "-",
+	"\u2080": "0",
+	"\u2081": "1",
+	"\u2082": "2",
+	"\u2083": "3",
+	"\u2084": "4",
+	"\u2085": "5",
+	"\u2086": "6",
+	"\u2087": "7",
+	"\u2088": "8",
+	"\u2089": "9",
+	"\u208a": "+",
+	"\u208b": "-",
+};
 
 /**
- * Language-agnostic diacritic and case folding:
- * NFD decomposition -> strip combining marks -> German sharp S -> lowercase.
+ * 1:1 UTF-16 code-unit normalization of BMP Unicode sub/superscript digits and signs
+ * to ASCII equivalents (preserves exact character indices: output.length === input.length).
+ */
+export function normalizeSubSuper(input: string): string {
+	if (!NON_ASCII_RE.test(input)) return input;
+	SUB_SUPER_RE.lastIndex = 0;
+	if (!SUB_SUPER_RE.test(input)) return input;
+	SUB_SUPER_RE.lastIndex = 0;
+	return input.replace(SUB_SUPER_RE, (ch) => SUB_SUPER_MAP[ch] ?? ch);
+}
+
+/**
+ * Language-agnostic diacritic, sub/superscript, and case folding:
+ * sub/superscript -> ASCII -> NFD decomposition -> strip combining marks -> German sharp S -> lowercase.
  * Fast-paths pure ASCII tokens directly to .toLowerCase() (mathematically identical).
  */
 export function foldText(input: string): string {
 	if (!NON_ASCII_RE.test(input)) {
 		return input.toLowerCase();
 	}
-	return input
+	return normalizeSubSuper(input)
 		.normalize("NFD")
 		.replace(/\p{M}+/gu, "")
 		.replace(/\u00df/g, "ss")

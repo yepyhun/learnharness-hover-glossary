@@ -8,7 +8,7 @@
  *    preserving space vs hyphen transitions, with bounded prefix matching (L >= 5).
  */
 import type { PluginInlineDecorationRange } from "learnharness-plugin-api";
-import { foldText } from "./types.ts";
+import { foldText, normalizeSubSuper } from "./types.ts";
 
 export interface MatchableEntry {
 	slug: string;
@@ -68,8 +68,10 @@ const PURE_LETTER_TAIL_RE = /^\p{L}+$/u;
 const SPACE_SEP_RE = /^\s+$/;
 const HYPHEN_SEP_RE = /^-$/;
 const SLASH_SEP_RE = /^\/$/;
-// Keep ion charge '+' only when NOT followed by another letter/digit (so Ca2+ channels stays intact while mitochondria+ATP splits).
-const RAW_TOKEN_RE = /[\p{L}\p{N}\p{M}_]+(?:\+(?![\p{L}\p{N}]))?/gu;
+// Keep bounded digit formulas (e.g. 9x2+2, 9x3+0) atomic, and keep ion charge '+'
+// only when NOT followed by another letter/digit (so Ca2+ channels stays intact while mitochondria+ATP splits).
+const RAW_TOKEN_RE =
+	/(?<![\p{L}\p{N}\p{M}_])\d+(?:[\u00d7+]\d+)+(?![\p{L}\p{N}\p{M}_])|[\p{L}\p{N}\p{M}_]+(?:\+(?![\p{L}\p{N}]))?/gu;
 
 const MIN_PREFIX_STEM_LEN = 5;
 const MAX_FINAL_TAIL = 6;
@@ -81,7 +83,7 @@ const TAIL_RATIO = 0.65;
  * Applies only to single-token codes (no whitespace) unless explicit strictCase === true.
  */
 export function isStrictCodeTerm(raw: string, explicitStrictCase?: boolean): boolean {
-	const t = raw.trim();
+	const t = normalizeSubSuper(raw.trim());
 	if (!t) return false;
 	if (explicitStrictCase === true) return true;
 	if (explicitStrictCase === false) return false;
@@ -163,15 +165,16 @@ function classifySeparator(gap: string): SeparatorKind {
 }
 
 function tokenizeRaw(text: string): RawToken[] {
+	const norm = normalizeSubSuper(text);
 	const tokens: RawToken[] = [];
 	RAW_TOKEN_RE.lastIndex = 0;
 	let match: RegExpExecArray | null;
 	let prevEnd = -1;
-	while ((match = RAW_TOKEN_RE.exec(text)) !== null) {
+	while ((match = RAW_TOKEN_RE.exec(norm)) !== null) {
 		const raw = match[0];
 		const start = match.index;
 		const end = start + raw.length;
-		const sepBefore: SeparatorKind = prevEnd < 0 ? "none" : classifySeparator(text.slice(prevEnd, start));
+		const sepBefore: SeparatorKind = prevEnd < 0 ? "none" : classifySeparator(norm.slice(prevEnd, start));
 		tokens.push({
 			start,
 			end,
@@ -220,9 +223,10 @@ function insertFoldedLookupToken(lookup: FoldedLookup, foldedToken: string): Fol
 }
 
 function insertStrictTerm(root: StrictTrieNode, term: string, slug: string, isCanonical: boolean): void {
+	const normalized = normalizeSubSuper(term);
 	let node = root;
-	for (let i = 0; i < term.length; i++) {
-		const ch = term[i]!;
+	for (let i = 0; i < normalized.length; i++) {
+		const ch = normalized[i]!;
 		let child = node.children.get(ch);
 		if (!child) {
 			child = { children: new Map() };
@@ -237,7 +241,7 @@ function insertStrictTerm(root: StrictTrieNode, term: string, slug: string, isCa
 }
 
 function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string, isCanonical: boolean): void {
-	const trimmed = rawTerm.trim();
+	const trimmed = normalizeSubSuper(rawTerm.trim());
 	const tokens = tokenizeRaw(trimmed);
 	if (tokens.length === 0) return;
 	// Reject terms where leading/trailing non-word symbols (e.g. "+ side", "- end", "$+$ end")
@@ -364,12 +368,13 @@ export class GlossaryMatcher {
 		if (!text || (!this.hasStrictEntries && !this.hasFoldedEntries)) return [];
 
 		const candidates: MatchCandidate[] = [];
+		const normalizedText = normalizeSubSuper(text);
 
 		if (this.hasStrictEntries) {
-			this.scanStrict(text, candidates);
+			this.scanStrict(normalizedText, candidates);
 		}
 		if (this.hasFoldedEntries) {
-			this.scanFolded(text, candidates);
+			this.scanFolded(normalizedText, candidates);
 		}
 
 		if (candidates.length === 0) return [];
