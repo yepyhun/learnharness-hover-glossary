@@ -84,6 +84,7 @@ function createMockFrontendHost(options: {
 	entries: GlossaryEntry[];
 	loadError?: string;
 	labels?: Partial<GlossaryUiLabels>;
+	surfaceParent?: HTMLElement;
 }): MockHostHarness {
 	const controller = new AbortController();
 	let pathname = options.pathname ?? "/chat/chat-bio-1";
@@ -196,11 +197,13 @@ function createMockFrontendHost(options: {
 					},
 				};
 			},
-			openSurface: (props: PluginSurfaceProps) => {
+			openSurface: (props: PluginSurfaceProps, opts?: { signal?: AbortSignal }) => {
 				const mountCtrl = new AbortController();
+				const onOuterAbort = () => mountCtrl.abort();
+				opts?.signal?.addEventListener("abort", onOuterAbort, { once: true });
 				const hostDiv = document.createElement("div");
 				hostDiv.setAttribute("data-surface-title", props.title);
-				document.body.appendChild(hostDiv);
+				(options.surfaceParent ?? document.body).appendChild(hostDiv);
 				harness.surfaceContainer = hostDiv;
 				let cleanupFn: (() => void) | undefined;
 				if (typeof props.content === "function") {
@@ -217,6 +220,7 @@ function createMockFrontendHost(options: {
 					dispose: () => {
 						if (disposed) return;
 						disposed = true;
+						opts?.signal?.removeEventListener("abort", onOuterAbort);
 						harness.surfaceDisposeCalls.push(++seq);
 						mountCtrl.abort();
 						cleanupFn?.();
@@ -1070,5 +1074,197 @@ test("registerSelectionAction tracks labels.addToGlossary across glossary.index 
 		disposeLoc();
 		assert.equal(locHost.selectionActions.length, 0);
 		assert.equal(locHost.selectionActionDisposeCount, 3);
+	});
+});
+
+test("Detail Surface click-outside-to-close backdrop dismiss, guards, listener cleanup, and card framing CSS", async () => {
+	// 1. Card framing CSS & reduced-motion cascade order invariant
+	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
+	const surfaceBlock = /\.cg-surface\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+	assert.ok(surfaceBlock.includes("margin: 24px auto"), ".cg-surface must use 24px auto card margin");
+	assert.ok(surfaceBlock.includes("border-radius: 12px"), ".cg-surface must use 12px card border-radius");
+	assert.ok(surfaceBlock.includes("box-shadow:"), ".cg-surface must include subtle card box-shadow");
+	assert.ok(
+		cssText.indexOf("@media (prefers-reduced-motion: reduce)") < cssText.indexOf('.cg-tooltip[data-instant="true"]'),
+		"prefers-reduced-motion must appear strictly before [data-instant=true]",
+	);
+	assert.equal(cssText.includes("transition: all"), false, "styles must never use transition: all");
+
+	await withDom(async () => {
+		const dispatchPtr = (
+			target: EventTarget,
+			type: "pointerdown" | "pointerup" | "pointercancel",
+			opts: { isPrimary?: boolean; button?: number; pointerId?: number; clientX?: number; clientY?: number } = {},
+		) => {
+			const ev = new Event(type, { bubbles: true });
+			Object.defineProperties(ev, {
+				isPrimary: { value: opts.isPrimary ?? true },
+				button: { value: opts.button ?? 0 },
+				pointerId: { value: opts.pointerId ?? 1 },
+				clientX: { value: opts.clientX ?? 10 },
+				clientY: { value: opts.clientY ?? 10 },
+			});
+			target.dispatchEvent(ev);
+		};
+
+		const scrollEl = document.createElement("div");
+		scrollEl.getBoundingClientRect = () =>
+			({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+		Object.defineProperty(scrollEl, "clientWidth", { value: 784, configurable: true });
+		Object.defineProperty(scrollEl, "clientHeight", { value: 584, configurable: true });
+		document.body.appendChild(scrollEl);
+
+		// Track add/removeEventListener balance on document for pointer events
+		const origAdd = document.addEventListener.bind(document);
+		const origRemove = document.removeEventListener.bind(document);
+		let addedPtrListeners = 0;
+		let removedPtrListeners = 0;
+		document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: unknown) => {
+			if (type === "pointerdown" || type === "pointerup" || type === "pointercancel") addedPtrListeners++;
+			return origAdd(type, listener, opts as AddEventListenerOptions);
+		}) as typeof document.addEventListener;
+		document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: unknown) => {
+			if (type === "pointerdown" || type === "pointerup" || type === "pointercancel") removedPtrListeners++;
+			return origRemove(type, listener, opts as EventListenerOptions);
+		}) as typeof document.removeEventListener;
+
+		const host = createMockFrontendHost({
+			pathname: "/chat/chat-backdrop-1",
+			entries: [SAMPLE_COPI],
+			surfaceParent: scrollEl,
+		});
+		const dispose = await activateFrontend(host.ctx);
+		const dec = host.decorators[0]!;
+		const baseAdded = addedPtrListeners;
+		const baseRemoved = removedPtrListeners;
+		const activeSurfacePtrListeners = () => (addedPtrListeners - baseAdded) - (removedPtrListeners - baseRemoved);
+
+		const triggerSpan = document.createElement("span");
+		triggerSpan.textContent = "COPI";
+		document.body.appendChild(triggerSpan);
+
+		const openDrawer = async () => {
+			dec.onActivate?.({
+				element: triggerSpan,
+				key: "copi",
+				matchedText: "COPI",
+				scope: "teaching:settled",
+				inputType: "mouse",
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(Boolean(host.surfaceContainer), true, "surface must be mounted");
+		};
+
+		// A. Opening pointerup without prior post-mount pointerdown MUST NOT self-close
+		await openDrawer();
+		const disposesBefore = host.surfaceDisposeCalls.length;
+		dispatchPtr(host.surfaceContainer!, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "opening pointerup must not self-close");
+		assert.equal(Boolean(host.surfaceContainer), true);
+
+		// B. Click inside .cg-surface does NOT close
+		const cardEl = host.surfaceContainer!.querySelector(".cg-surface") as HTMLElement;
+		const summaryEl = cardEl.querySelector(".cg-surface-summary") as HTMLElement;
+		dispatchPtr(summaryEl, "pointerdown");
+		dispatchPtr(summaryEl, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "click inside .cg-surface must not close");
+
+		// C. Text-selection drag (pointerdown inside .cg-surface, pointerup outside) does NOT close
+		dispatchPtr(summaryEl, "pointerdown");
+		dispatchPtr(host.surfaceContainer!, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "text-selection drag ending outside must not close");
+
+		// D. Scrollbar edge clicks on scrollEl (right & bottom scrollbars) do NOT close
+		dispatchPtr(scrollEl, "pointerdown", { clientX: 792, clientY: 100 });
+		dispatchPtr(scrollEl, "pointerup", { clientX: 792, clientY: 100 });
+		dispatchPtr(scrollEl, "pointerdown", { clientX: 100, clientY: 590 });
+		dispatchPtr(scrollEl, "pointerup", { clientX: 100, clientY: 590 });
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "scrollbar click on scrollEl must not close");
+
+		// E. Non-primary pointer, secondary button (right-click), and pointercancel do NOT close
+		dispatchPtr(host.surfaceContainer!, "pointerdown", { isPrimary: false });
+		dispatchPtr(host.surfaceContainer!, "pointerup", { isPrimary: false });
+		dispatchPtr(host.surfaceContainer!, "pointerdown", { button: 2 });
+		dispatchPtr(host.surfaceContainer!, "pointerup", { button: 2 });
+		dispatchPtr(host.surfaceContainer!, "pointerdown");
+		dispatchPtr(host.surfaceContainer!, "pointercancel");
+		dispatchPtr(host.surfaceContainer!, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "non-primary / right-click / cancelled gesture must not close");
+
+		// F. Click on excluded overlays & host Close button does NOT call dispose()
+		const dialogOverlay = document.createElement("div");
+		dialogOverlay.setAttribute("role", "dialog");
+		const dialogBtn = document.createElement("button");
+		dialogOverlay.appendChild(dialogBtn);
+		document.body.appendChild(dialogOverlay);
+
+		const popupHost = document.createElement("div");
+		popupHost.setAttribute("data-interaction-popup-host", "");
+		const popupChild = document.createElement("span");
+		popupHost.appendChild(popupChild);
+		document.body.appendChild(popupHost);
+
+		const menuHost = document.createElement("div");
+		menuHost.setAttribute("role", "menu");
+		document.body.appendChild(menuHost);
+
+		const radixPopper = document.createElement("div");
+		radixPopper.setAttribute("data-radix-popper-content-wrapper", "");
+		document.body.appendChild(radixPopper);
+
+		const closeBtn = document.createElement("button");
+		closeBtn.setAttribute("aria-label", "Close");
+		document.body.appendChild(closeBtn);
+
+		for (const excludedTarget of [dialogBtn, popupChild, menuHost, radixPopper, closeBtn]) {
+			dispatchPtr(excludedTarget, "pointerdown");
+			dispatchPtr(excludedTarget, "pointerup");
+		}
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "excluded overlays and Close button must not trigger backdrop dispose");
+
+		// G. Click outside while editing === true does NOT close (unsaved-edit safety!)
+		(host.surfaceContainer!.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+		assert.equal(Boolean(host.surfaceContainer!.querySelector("form.cg-form")), true);
+		dispatchPtr(host.surfaceContainer!, "pointerdown");
+		dispatchPtr(host.surfaceContainer!, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore, "outside click while editing must not discard edits");
+
+		// Exit edit mode via Cancel -> returns to view mode -> outside pointerdown+pointerup NOW closes once!
+		const cancelBtn = Array.from(host.surfaceContainer!.querySelectorAll("button")).find(
+			(b) => b.textContent === "Cancel",
+		)!;
+		cancelBtn.click();
+		assert.equal(Boolean(host.surfaceContainer!.querySelector("form.cg-form")), false);
+
+		dispatchPtr(host.surfaceContainer!, "pointerdown");
+		dispatchPtr(host.surfaceContainer!, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore + 1, "outside backdrop click must dispose surface once");
+		assert.equal(Boolean(host.surfaceContainer), false);
+		assert.equal(activeSurfacePtrListeners(), 0, "pointer listeners must detach cleanly on dispose()");
+
+		// H. Re-open, click on scrollEl inside client area closes; re-open & abort signal detaches listeners cleanly
+		await openDrawer();
+		assert.equal(activeSurfacePtrListeners(), 3, "active surface must attach 3 pointer listeners");
+		dispatchPtr(scrollEl, "pointerdown", { clientX: 20, clientY: 20 });
+		dispatchPtr(scrollEl, "pointerup", { clientX: 20, clientY: 20 });
+		assert.equal(host.surfaceDisposeCalls.length, disposesBefore + 2, "client-area click on scrollEl must close");
+		assert.equal(activeSurfacePtrListeners(), 0);
+
+		await openDrawer();
+		assert.equal(activeSurfacePtrListeners(), 3, "active surface must hold pointer listeners before abort");
+		host.controller.abort();
+		assert.equal(
+			addedPtrListeners - removedPtrListeners,
+			0,
+			"aborting ctx.signal must detach all plugin and surface pointer listeners cleanly",
+		);
+
+		// Post-abort outside clicks do not throw or fire extra disposes
+		const disposesAfterAbort = host.surfaceDisposeCalls.length;
+		dispatchPtr(document.body, "pointerdown");
+		dispatchPtr(document.body, "pointerup");
+		assert.equal(host.surfaceDisposeCalls.length, disposesAfterAbort);
+
+		dispose();
 	});
 });

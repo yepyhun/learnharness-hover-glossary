@@ -39,7 +39,7 @@ const UPSERT_SCHEMA = {
 		},
 		quickSummary: {
 			type: "string",
-			description: `Crisp hover essence stating what it is and its core role in clear language with essential domain terms (<= ${MAX_QUICK_SUMMARY_LEN} chars).`,
+			description: `Standalone canonical hover essence stating what the concept physically or functionally IS (structure, mechanism, or defining criterion) and its core role in clear language with essential domain terms (<= ${MAX_QUICK_SUMMARY_LEN} chars). Never write circular tautologies or single-turn incidental framing; put turn-specific analogies or parallels in detail.`,
 		},
 		aliases: {
 			type: "array",

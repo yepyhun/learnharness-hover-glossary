@@ -590,6 +590,35 @@ test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, a
 		assert.equal(lysoSeeded.detailsByCourse[0]!.markdown, longStatement);
 		assert.equal(store.get("runonnode"), null);
 
+		// Short graph statement (<= 140 chars) MUST also populate detailsByCourse (never leave detail view empty!)
+		const shortStatement = "Double-membrane organelle generating ATP via oxidative phosphorylation.";
+		assert.ok(shortStatement.length <= MAX_QUICK_SUMMARY_LEN);
+		const shortLearning: PluginLearningData = {
+			directory: dir,
+			listSessions: () => [],
+			getSession: () => null,
+			graph: () => ({
+				nodes: [
+					{
+						id: "g-short",
+						name: "Mitochondrion",
+						statement: shortStatement,
+						aliases: [],
+						createdAt: "2026-01-01T00:00:00.000Z",
+						provenance: [{ chatId: "c1", messageId: "m2" }],
+					},
+				],
+			}),
+		};
+		const shortSeeded = await seedFromGraph(store, shortLearning);
+		assert.equal(shortSeeded.added, 1);
+		const mitoSeeded = store.get("mitochondrion")!;
+		assert.equal(mitoSeeded.quickSummary, shortStatement);
+		assert.equal(mitoSeeded.summaryOrigin, "seed");
+		assert.equal(mitoSeeded.detailsByCourse.length, 1, "short <=140 graph statement must populate detailsByCourse");
+		assert.equal(mitoSeeded.detailsByCourse[0]!.courseTag, "Knowledge Graph");
+		assert.equal(mitoSeeded.detailsByCourse[0]!.markdown, shortStatement);
+
 		// Stage 2/3 LLM upgrades Stage-1 "seed" Lysosome -> "llm", while protecting "user" COPI!
 		let callNum = 0;
 		const controller = new AbortController();
@@ -649,6 +678,9 @@ test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection de
 		assert.match(prompt, /one atomic concept per entry/i);
 		assert.match(prompt, /true synonyms/i);
 		assert.match(prompt, /essential domain terms/i);
+		assert.match(prompt, /standalone canonical/i);
+		assert.match(prompt, /tautolog/i);
+		assert.match(prompt, /single-turn incidental/i);
 		assert.match(prompt, /always include detail/i);
 		assert.match(prompt, /expand on quickSummary rather than repeating it/i);
 		assert.equal(prompt.includes("optional richer markdown note"), false, "detail must not be marked optional in JSON schema");

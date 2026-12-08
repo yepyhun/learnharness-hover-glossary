@@ -165,6 +165,9 @@ test("B-1 & B-2: glossary_upsert schema uses <= 140, expects detail, offloads ov
 		assert.ok(props.quickSummary?.description?.includes(`${MAX_QUICK_SUMMARY_LEN}`));
 		assert.equal(props.quickSummary?.description?.includes("220"), false);
 		assert.match(props.quickSummary?.description ?? "", /essential domain terms/i);
+		assert.match(props.quickSummary?.description ?? "", /standalone canonical/i);
+		assert.match(props.quickSummary?.description ?? "", /tautolog/i);
+		assert.match(props.quickSummary?.description ?? "", /single-turn incidental/i);
 		assert.equal(/\boptional\b/i.test(props.detail?.description ?? ""), false, "detail description must not mark detail as optional");
 		assert.match(props.detail?.description ?? "", /always provide/i);
 		assert.match(props.detail?.description ?? "", /expand on quickSummary/i);

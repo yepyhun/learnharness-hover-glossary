@@ -24,6 +24,36 @@ import {
 	type GlossaryUpsertInput,
 } from "./types.ts";
 
+const BACKDROP_DISMISS_EXCLUDE_SELECTOR =
+	'[data-interaction-popup-host], [role="dialog"], [role="menu"], [data-radix-popper-content-wrapper], button[aria-label="Close"]';
+
+function isExcludedBackdropTarget(target: EventTarget | null, rootEl: HTMLElement | null): boolean {
+	if (!target || typeof target !== "object") return true;
+	const node = target as Node;
+	if (rootEl && typeof rootEl.contains === "function" && rootEl.contains(node)) {
+		return true;
+	}
+	const el =
+		(node as HTMLElement).nodeType === 1
+			? (node as HTMLElement)
+			: ((node as Node).parentElement ?? null);
+	if (el && typeof el.closest === "function" && el.closest(BACKDROP_DISMISS_EXCLUDE_SELECTOR)) {
+		return true;
+	}
+	return false;
+}
+
+function isScrollElScrollbarHit(scrollEl: HTMLElement | null, ev: PointerEvent): boolean {
+	if (!scrollEl || ev.target !== scrollEl || typeof scrollEl.getBoundingClientRect !== "function") {
+		return false;
+	}
+	const rect = scrollEl.getBoundingClientRect();
+	return (
+		rect.width > 0 &&
+		(ev.clientX >= rect.left + scrollEl.clientWidth || ev.clientY >= rect.top + scrollEl.clientHeight)
+	);
+}
+
 export function isChatRoute(pathname: string): boolean {
 	return /^\/chat\/[^/]+/.test(pathname);
 }
@@ -69,6 +99,7 @@ export function openDetailSurface(
 	const labels = options.labels ?? DEFAULT_GLOSSARY_LABELS;
 	let handleRef: PluginWidgetHandle<PluginSurfaceProps> | null = null;
 	let currentEntry: GlossaryEntry | null = null;
+	let currentRootEl: HTMLElement | null = null;
 	let editing = options.createNew === true || options.initialEdit === true;
 	let confirmDelete = false;
 	let loading = !options.createNew;
@@ -93,6 +124,7 @@ export function openDetailSurface(
 
 		const root = document.createElement("div");
 		root.className = "cg-surface";
+		currentRootEl = root;
 		container.appendChild(root);
 
 		if (loading) {
@@ -434,6 +466,69 @@ export function openDetailSurface(
 			background: "dimmed",
 			content: (container, signal) => {
 				render(container, signal);
+
+				// Click-outside-to-close backdrop dismiss (mirrors host useBackdropDismiss)
+				const doc = container.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+				let armed = false;
+				let armedPointerId: number | null = null;
+				let backdropDetached = false;
+
+				const onPointerDown = (rawEv: Event) => {
+					const ev = rawEv as PointerEvent;
+					armed = false;
+					armedPointerId = null;
+					if (editing || signal.aborted) return;
+					if (!ev.isPrimary || ev.button !== 0) return;
+					if (isExcludedBackdropTarget(ev.target, currentRootEl)) return;
+					if (isScrollElScrollbarHit(container.parentElement, ev)) return;
+					armed = true;
+					armedPointerId = typeof ev.pointerId === "number" ? ev.pointerId : null;
+				};
+
+				const onPointerUp = (rawEv: Event) => {
+					const ev = rawEv as PointerEvent;
+					if (!armed) return;
+					const expectedPointerId = armedPointerId;
+					armed = false;
+					armedPointerId = null;
+					if (editing || signal.aborted) return;
+					if (!ev.isPrimary || ev.button !== 0) return;
+					if (
+						expectedPointerId !== null &&
+						typeof ev.pointerId === "number" &&
+						ev.pointerId !== expectedPointerId
+					) {
+						return;
+					}
+					if (isExcludedBackdropTarget(ev.target, currentRootEl)) return;
+					if (isScrollElScrollbarHit(container.parentElement, ev)) return;
+					handleRef?.dispose();
+				};
+
+				const onPointerCancel = () => {
+					armed = false;
+					armedPointerId = null;
+				};
+
+				const detachBackdrop = () => {
+					if (backdropDetached) return;
+					backdropDetached = true;
+					armed = false;
+					armedPointerId = null;
+					if (doc) {
+						doc.removeEventListener("pointerdown", onPointerDown, true);
+						doc.removeEventListener("pointerup", onPointerUp, true);
+						doc.removeEventListener("pointercancel", onPointerCancel, true);
+					}
+				};
+
+				if (doc) {
+					doc.addEventListener("pointerdown", onPointerDown, { capture: true, signal });
+					doc.addEventListener("pointerup", onPointerUp, { capture: true, signal });
+					doc.addEventListener("pointercancel", onPointerCancel, { capture: true, signal });
+					signal.addEventListener("abort", detachBackdrop, { once: true });
+				}
+
 				if (options.slug && !options.createNew) {
 					void ctx
 						.call<{ entry: GlossaryEntry | null }>("glossary.get", { slug: options.slug })
@@ -454,6 +549,9 @@ export function openDetailSurface(
 						});
 				}
 				return () => {
+					signal.removeEventListener("abort", detachBackdrop);
+					detachBackdrop();
+					currentRootEl = null;
 					disposeChildren();
 				};
 			},
