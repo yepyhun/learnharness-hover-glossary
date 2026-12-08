@@ -628,9 +628,21 @@ export class GlossaryStore {
 				updatedAt: nowIso,
 			};
 
+			const prevEntry = existing;
+			const prevRevision = this._revision;
 			this.data.entries[slug] = entry;
 			this._revision++;
-			this.persistSync();
+			try {
+				this.persistSync();
+			} catch (error) {
+				if (prevEntry) {
+					this.data.entries[slug] = prevEntry;
+				} else {
+					delete this.data.entries[slug];
+				}
+				this._revision = prevRevision;
+				throw error;
+			}
 			return { entry: cloneEntry(entry), created, revision: this._revision };
 		});
 	}
@@ -645,10 +657,20 @@ export class GlossaryStore {
 			if (!existing) {
 				throw new Error(`Glossary entry not found: ${slug}`);
 			}
+			const prevMuted = existing.muted;
+			const prevUpdatedAt = existing.updatedAt;
+			const prevRevision = this._revision;
 			existing.muted = muted;
 			existing.updatedAt = new Date(this.now()).toISOString();
 			this._revision++;
-			this.persistSync();
+			try {
+				this.persistSync();
+			} catch (error) {
+				existing.muted = prevMuted;
+				existing.updatedAt = prevUpdatedAt;
+				this._revision = prevRevision;
+				throw error;
+			}
 			return { entry: cloneEntry(existing), revision: this._revision };
 		});
 	}
@@ -656,13 +678,25 @@ export class GlossaryStore {
 	delete(slug: string): Promise<{ deleted: boolean; revision: number }> {
 		return this.enqueueWrite(() => {
 			assertSafeKey(slug, "slug");
-			if (!this.data.entries[slug]) {
+			const prevEntry = this.data.entries[slug];
+			if (!prevEntry) {
 				return { deleted: false, revision: this._revision };
 			}
+			const prevCooldown = this.lookupCooldownUntil.get(slug);
+			const prevRevision = this._revision;
 			delete this.data.entries[slug];
 			this.lookupCooldownUntil.delete(slug);
 			this._revision++;
-			this.persistSync();
+			try {
+				this.persistSync();
+			} catch (error) {
+				this.data.entries[slug] = prevEntry;
+				if (prevCooldown !== undefined) {
+					this.lookupCooldownUntil.set(slug, prevCooldown);
+				}
+				this._revision = prevRevision;
+				throw error;
+			}
 			return { deleted: true, revision: this._revision };
 		});
 	}
@@ -698,10 +732,29 @@ export class GlossaryStore {
 			}
 
 			const nowIso = new Date(nowMs).toISOString();
+			const prevCount = entry.lookupCount;
+			const prevLookedUpAt = entry.lastLookedUpAt;
+			const prevCooldown = this.lookupCooldownUntil.get(slug);
+
 			entry.lookupCount += 1;
 			entry.lastLookedUpAt = nowIso;
 			this.lookupCooldownUntil.set(slug, nowMs + LOOKUP_COOLDOWN_MS);
-			this.persistSync();
+			try {
+				this.persistSync();
+			} catch (error) {
+				entry.lookupCount = prevCount;
+				if (prevLookedUpAt !== undefined) {
+					entry.lastLookedUpAt = prevLookedUpAt;
+				} else {
+					delete entry.lastLookedUpAt;
+				}
+				if (prevCooldown !== undefined) {
+					this.lookupCooldownUntil.set(slug, prevCooldown);
+				} else {
+					this.lookupCooldownUntil.delete(slug);
+				}
+				throw error;
+			}
 			return {
 				recorded: true,
 				lookupCount: entry.lookupCount,
@@ -718,6 +771,7 @@ export class GlossaryStore {
 		sideChatCounts?: Record<string, number>;
 	}): Promise<void> {
 		return this.enqueueWrite(() => {
+			const prevWatermarks = this.getWatermarks();
 			let changed = false;
 			if (patch.chatId && !isForbiddenKey(patch.chatId)) {
 				if (
@@ -747,7 +801,12 @@ export class GlossaryStore {
 				}
 			}
 			if (changed) {
-				this.persistSync();
+				try {
+					this.persistSync();
+				} catch (error) {
+					this.data.watermarks = prevWatermarks;
+					throw error;
+				}
 			}
 		});
 	}

@@ -6,7 +6,6 @@ import type { PluginBackendContext } from "learnharness-plugin-api";
 import { GlossaryExtractor, seedFromGraph } from "./extractor.ts";
 import { GlossaryStore } from "./store.ts";
 import {
-	GLOSSARY_AGENT_INSTRUCTIONS,
 	GLOSSARY_AGENT_KINDS,
 	createGlossaryTools,
 } from "./tools.ts";
@@ -155,17 +154,11 @@ export async function activate(
 		}),
 	);
 
-	// Native agent tools + concise 1-line instruction
+	// Native agent tools (Rev 3: 0 registerInstructions — zero prompt bloat)
 	unregisters.push(
 		ctx.registerTools({
 			agents: GLOSSARY_AGENT_KINDS,
 			create: (toolCtx) => createGlossaryTools({ store, onMutate: emitUpdated }, toolCtx),
-		}),
-	);
-	unregisters.push(
-		ctx.registerInstructions({
-			agents: GLOSSARY_AGENT_KINDS,
-			text: GLOSSARY_AGENT_INSTRUCTIONS,
 		}),
 	);
 

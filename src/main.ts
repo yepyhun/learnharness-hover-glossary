@@ -145,8 +145,12 @@ export async function activate(
 	const tooltip = new GlossaryTooltipController({
 		getEntry: (slug) => entriesBySlug.get(slug),
 		onMute: async (slug) => {
-			await ctx.call("glossary.mute", { slug, muted: true });
-			await refreshIndex();
+			try {
+				await ctx.call("glossary.mute", { slug, muted: true });
+				await refreshIndex();
+			} catch {
+				// Avoid unhandled rejection on failed mute click
+			}
 		},
 		onOpenDetails: (slug, trigger) => {
 			openEntrySurface(slug, trigger);

@@ -515,6 +515,7 @@ test("Overview view: 0 / 1 / 500 entries pagination, Most looked up (>=3) sort, 
 	const reducedIdx = cssText.indexOf("@media (prefers-reduced-motion: reduce)");
 	const instantIdx = cssText.indexOf('.cg-tooltip[data-instant="true"]');
 	assert.ok(reducedIdx > 0 && instantIdx > reducedIdx, "data-instant rule MUST follow prefers-reduced-motion media query");
+	assert.ok(cssText.includes("@media (hover: hover) and (pointer: fine)"), "hover rules MUST be gated inside fine-pointer media query");
 	assert.equal(/transition\s*:\s*all\b/i.test(cssText), false, "must NEVER use transition: all");
 	assert.equal(/scale\(0\)/i.test(cssText), false, "must NEVER animate from scale(0)");
 
@@ -595,5 +596,84 @@ test("Overview view: 0 / 1 / 500 entries pagination, Most looked up (>=3) sort, 
 
 		mountCtrl500.abort();
 		dispose500();
+	});
+});
+
+test("BLOCKER #1 regression: createNew ('+ Add concept') transitions to detail view on Save and disposes on Cancel", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({
+			pathname: "/plugins/concept-glossary/overview",
+			entries: [],
+		});
+		// Extend mock RPC to handle glossary.upsert for createNew flow
+		const origCall = host.ctx.call;
+		const savedMap = new Map<string, GlossaryEntry>();
+		host.ctx.call = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.upsert") {
+				const payload = input as { term: string; quickSummary: string; kind?: "concept" | "process" };
+				const slug = payload.term.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+				const entry: GlossaryEntry = {
+					slug,
+					term: payload.term,
+					kind: payload.kind ?? "concept",
+					aliases: [],
+					quickSummary: payload.quickSummary,
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-07-01T12:00:00.000Z",
+					updatedAt: "2026-07-01T12:00:00.000Z",
+				};
+				savedMap.set(slug, entry);
+				return { entry, created: true, revision: 2 } as T;
+			}
+			if (op === "glossary.get") {
+				const slug = (input as { slug: string }).slug;
+				if (savedMap.has(slug)) return { entry: savedMap.get(slug)! } as T;
+			}
+			return origCall<T>(op, input);
+		};
+
+		const dispose = await activateFrontend(host.ctx, { searchDebounceMs: 0 });
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const mountCtrl = new AbortController();
+		host.views.get("overview")!.mount(container, mountCtrl.signal);
+
+		const getSurface = () => host.surfaceContainer;
+
+		// 1. Click "+ Add concept" -> Cancel disposes surface cleanly
+		const addBtn = container.querySelector('[data-action="add-concept"]') as HTMLButtonElement;
+		addBtn.click();
+		assert.ok(getSurface()?.querySelector("form.cg-form"), "createNew must open edit form");
+		const cancelBtn = Array.from(getSurface()!.querySelectorAll("button")).find(
+			(b) => b.textContent === "Cancel",
+		)!;
+		cancelBtn.click();
+		assert.equal(getSurface(), null, "Cancel on createNew must dispose surface");
+
+		// 2. Click "+ Add concept" -> Fill & Submit Save -> MUST exit form into detail view!
+		addBtn.click();
+		const form = getSurface()!.querySelector("form.cg-form") as HTMLFormElement;
+		(form.querySelector('input[name="term"]') as HTMLInputElement).value = "Rab GTPase";
+		(form.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement).value =
+			"Small GTPase regulating vesicle tethering.";
+		form.dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 20));
+
+		assert.equal(
+			Boolean(getSurface()?.querySelector("form.cg-form")),
+			false,
+			"Save on createNew MUST exit edit form into detail view",
+		);
+		assert.equal(
+			getSurface()?.querySelector(".cg-surface-title")?.textContent,
+			"Rab GTPase",
+			"Detail view must show newly saved term",
+		);
+
+		mountCtrl.abort();
+		dispose();
 	});
 });

@@ -13,10 +13,6 @@
 	transition: color 120ms ease, text-decoration-color 120ms ease;
 }
 
-.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"]:hover {
-	text-decoration-color: var(--lh-accent, #3b82f6);
-}
-
 .lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"]:focus-visible {
 	outline: 2px solid var(--lh-accent, #3b82f6);
 	outline-offset: 2px;
@@ -148,10 +144,6 @@
 	transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
 }
 
-.cg-btn:hover {
-	background: var(--accent, rgba(128, 128, 128, 0.12));
-}
-
 .cg-btn:active {
 	transform: scale(0.97);
 }
@@ -167,8 +159,18 @@
 	color: #ffffff;
 }
 
-.cg-btn--primary:hover {
-	opacity: 0.92;
+@media (hover: hover) and (pointer: fine) {
+	.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"]:hover {
+		text-decoration-color: var(--lh-accent, #3b82f6);
+	}
+
+	.cg-btn:hover {
+		background: var(--accent, rgba(128, 128, 128, 0.12));
+	}
+
+	.cg-btn--primary:hover {
+		opacity: 0.92;
+	}
 }
 
 .cg-btn--danger {
@@ -276,6 +278,8 @@
 	gap: 6px;
 	font-size: 13.5px;
 	line-height: 1.45;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .cg-course-detail {
@@ -449,6 +453,16 @@
 	font-size: 12px;
 	cursor: pointer;
 	flex-shrink: 0;
+	transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
+}
+
+.cg-filter-chip:active {
+	transform: scale(0.97);
+}
+
+.cg-filter-chip:focus-visible {
+	outline: 2px solid var(--lh-accent, #3b82f6);
+	outline-offset: 2px;
 }
 
 .cg-filter-chip[aria-pressed="true"] {
@@ -558,7 +572,9 @@
 	}
 
 	.cg-btn,
-	.cg-btn:active {
+	.cg-btn:active,
+	.cg-filter-chip,
+	.cg-filter-chip:active {
 		transition: none;
 		transform: none;
 	}

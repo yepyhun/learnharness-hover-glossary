@@ -240,6 +240,42 @@ test("dirty case 4: multi-word STEM phrases (+ and / inside tokens), aliases, sh
 	]);
 });
 
+test("BLOCKER #4 regression: slash separator, word+word split, G1/S checkpoint, and pure-letter inflection tails", () => {
+	const entries: MatchableEntry[] = [
+		{ slug: "golgi", term: "Golgi" },
+		{ slug: "mitochondria", term: "Mitochondria" },
+		{ slug: "er", term: "ER" },
+		{ slug: "atp", term: "ATP" },
+		{ slug: "g1-s-checkpoint", term: "G1/S checkpoint" },
+		{ slug: "ca2-channels", term: "Ca2+ channels" },
+		{ slug: "na-k-atpase", term: "Na+/K+ ATPase" },
+	];
+
+	// 1. Slash-separated terms match BOTH sides cleanly
+	assert.deepEqual(matchedSlices("Golgi/ER exchange", entries), [
+		{ key: "golgi", text: "Golgi" },
+		{ key: "er", text: "ER" },
+	]);
+	assert.deepEqual(matchedSlices("mitochondria/ER contact sites", entries), [
+		{ key: "mitochondria", text: "mitochondria" },
+		{ key: "er", text: "ER" },
+	]);
+
+	// 2. Plus-joined terms match BOTH sides cleanly while Ca2+ channels & Na+/K+ ATPase remain intact
+	assert.deepEqual(matchedSlices("mitochondria+ATP coupling", entries), [
+		{ key: "mitochondria", text: "mitochondria" },
+		{ key: "atp", text: "ATP" },
+	]);
+	assert.deepEqual(matchedSlices("G1/S checkpoint and Ca2+ channels and Na+/K+ ATPase", entries), [
+		{ key: "g1-s-checkpoint", text: "G1/S checkpoint" },
+		{ key: "ca2-channels", text: "Ca2+ channels" },
+		{ key: "na-k-atpase", text: "Na+/K+ ATPase" },
+	]);
+
+	// 3. Prefix inflection tails MUST be pure letters (/^\p{L}+$/u): reject digit/symbol tails
+	assert.deepEqual(matchedSlices("mitochondria2 and Golgi_1 and mitochondria+", entries), []);
+});
+
 test("zero overlapping or nested spans and global longest-match-first ordering", () => {
 	const entries: MatchableEntry[] = [
 		{ slug: "golgi", term: "Golgi" },

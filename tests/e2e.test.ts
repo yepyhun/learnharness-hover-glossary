@@ -69,6 +69,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 			const pluginNotifListeners = new Set<(e: PluginNotification) => void>();
 			const registeredTools: PluginTools[] = [];
 			const emittedTopics: string[] = [];
+			let registerInstructionsCalls = 0;
 
 			const session: ChatRecord = {
 				id: "chat-e2e",
@@ -196,7 +197,10 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 						};
 					},
 				},
-				registerInstructions: () => () => undefined,
+				registerInstructions: () => {
+					registerInstructionsCalls++;
+					return () => undefined;
+				},
 				registerTools: (contrib) => {
 					registeredTools.push(contrib);
 					return () => undefined;
@@ -225,6 +229,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 				debounceMs: 15,
 				now: () => clock,
 			});
+			assert.equal(registerInstructionsCalls, 0, "Rev 3 mandates 0 registerInstructions calls");
 			assert.equal(fs.existsSync(path.join(dataDir, "glossary.json")), true);
 
 			// 2. Activate real Frontend wired to real Backend RPCs

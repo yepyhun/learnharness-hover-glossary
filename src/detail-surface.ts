@@ -30,6 +30,7 @@ export interface DetailSurfaceOptions {
 	createNew?: boolean;
 	initialEdit?: boolean;
 	trigger?: PluginInlineDecoratorEvent;
+	signal?: AbortSignal;
 	recordLookup(slug: string): void;
 	onMutated?: () => void;
 }
@@ -97,7 +98,7 @@ export function openDetailSurface(
 			return;
 		}
 
-		if (editing || options.createNew) {
+		if (editing) {
 			renderEditForm(root, currentEntry, ctx, {
 				isNew: !currentEntry,
 				onCancel: () => {
@@ -449,7 +450,7 @@ export function openDetailSurface(
 				};
 			},
 		},
-		{ signal: ctx.signal },
+		{ signal: options.signal ?? ctx.signal },
 	);
 
 	return handleRef;

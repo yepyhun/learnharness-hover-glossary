@@ -18,7 +18,7 @@ export interface MatchableEntry {
 	muted?: boolean;
 }
 
-type SeparatorKind = "none" | "space" | "hyphen" | "other";
+type SeparatorKind = "none" | "space" | "hyphen" | "slash" | "other";
 
 interface RawToken {
 	start: number;
@@ -48,6 +48,7 @@ interface FoldedTrieNode {
 	slug?: string;
 	spaceNext?: FoldedLookup;
 	hyphenNext?: FoldedLookup;
+	slashNext?: FoldedLookup;
 }
 
 interface MatchCandidate {
@@ -60,9 +61,12 @@ interface MatchCandidate {
 
 const IS_ALNUM_RE = /[\p{L}\p{N}\p{M}]/u;
 const IS_LOWER_LETTER_RE = /\p{Ll}/u;
+const PURE_LETTER_TAIL_RE = /^\p{L}+$/u;
 const SPACE_SEP_RE = /^\s+$/;
 const HYPHEN_SEP_RE = /^-$/;
-const RAW_TOKEN_RE = /[\p{L}\p{N}\p{M}+/_]+/gu;
+const SLASH_SEP_RE = /^\/$/;
+// Keep ion charge '+' only when NOT followed by another letter/digit (so Ca2+ channels stays intact while mitochondria+ATP splits).
+const RAW_TOKEN_RE = /[\p{L}\p{N}\p{M}_]+(?:\+(?![\p{L}\p{N}]))?/gu;
 
 const MIN_PREFIX_STEM_LEN = 5;
 const MAX_FINAL_TAIL = 6;
@@ -151,6 +155,7 @@ function hasStrictRightBoundary(text: string, end: number): boolean {
 function classifySeparator(gap: string): SeparatorKind {
 	if (SPACE_SEP_RE.test(gap)) return "space";
 	if (HYPHEN_SEP_RE.test(gap)) return "hyphen";
+	if (SLASH_SEP_RE.test(gap)) return "slash";
 	return "other";
 }
 
@@ -233,7 +238,7 @@ function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: strin
 	// Reject terms with unsupported internal punctuation separators (e.g. "foo. bar").
 	for (let i = 1; i < tokens.length; i++) {
 		const sep = tokens[i]!.sepBefore;
-		if (sep !== "space" && sep !== "hyphen") return;
+		if (sep !== "space" && sep !== "hyphen" && sep !== "slash") return;
 	}
 	let currentLookup = rootLookup;
 	let node: FoldedTrieNode | undefined;
@@ -245,6 +250,8 @@ function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: strin
 				currentLookup = node.spaceNext ?? (node.spaceNext = createFoldedLookup());
 			} else if (tok.sepBefore === "hyphen") {
 				currentLookup = node.hyphenNext ?? (node.hyphenNext = createFoldedLookup());
+			} else if (tok.sepBefore === "slash") {
+				currentLookup = node.slashNext ?? (node.slashNext = createFoldedLookup());
 			} else {
 				return;
 			}
@@ -444,6 +451,8 @@ export class GlossaryMatcher {
 					const tail = folded.length - item.token.length;
 					if (tail > item.maxTailFinal) continue;
 					if (!folded.startsWith(item.token)) continue;
+					// Inflection tails must be pure letters only (never digits or symbols).
+					if (!PURE_LETTER_TAIL_RE.test(folded.slice(item.token.length))) continue;
 
 					const nextTailSum = tailSoFar + tail;
 					if (item.node.slug) {
@@ -479,7 +488,9 @@ export class GlossaryMatcher {
 				? node.spaceNext
 				: sep === "hyphen"
 					? node.hyphenNext
-					: undefined;
+					: sep === "slash"
+						? node.slashNext
+						: undefined;
 		if (!nextLookup) return;
 		this.walkFolded(tokens, nextIdx, startOffset, nextLookup, tailSoFar, out);
 	}

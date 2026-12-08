@@ -288,7 +288,7 @@ declare module "learnharness-plugin-api" {
 
 	export interface AgentTool<TParams = Record<string, unknown>> {
 		name: string;
-		label?: string;
+		label: string;
 		description: string;
 		parameters: Record<string, unknown>;
 		execute(

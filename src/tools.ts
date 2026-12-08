@@ -23,9 +23,6 @@ import {
 
 export const GLOSSARY_AGENT_KINDS: PluginAgentKind[] = ["teacher", "prober", "practice"];
 
-export const GLOSSARY_AGENT_INSTRUCTIONS =
-	"Concept Glossary tools (glossary_upsert, glossary_search, glossary_mute) are available: record newly introduced concepts/processes concisely and inspect learner lookup counts when helpful.";
-
 const UPSERT_SCHEMA = {
 	type: "object",
 	additionalProperties: false,

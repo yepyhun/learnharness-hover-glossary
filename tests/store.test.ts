@@ -309,3 +309,70 @@ test("mute/unmute, delete, and course detail accumulation", async () => {
 		assert.equal(store.get("atp"), null);
 	});
 });
+
+test("BLOCKER #3 regression: failed persistSync rolls back in-memory state, cooldowns, watermarks, and revision", async () => {
+	await withTempDir(async (dir) => {
+		let clock = Date.parse("2026-06-01T10:00:00.000Z");
+		const store = new GlossaryStore(dir, { now: () => clock });
+		store.load();
+
+		await store.upsert({ term: "COPI", quickSummary: "Initial retrograde coat." });
+		const baselineRev = store.revision;
+		const baselineEntry = store.get("copi")!;
+
+		// Sabotage backupPath with a directory so persistSync deterministically throws across OSes
+		fs.rmSync(store.backupPath, { force: true });
+		fs.mkdirSync(store.backupPath);
+
+		// 1. Failed upsert (new entry + update existing) must rollback entry and revision
+		await assert.rejects(
+			() => store.upsert({ term: "Ghost", quickSummary: "Should never remain in memory." }),
+			/Expected regular file path/,
+		);
+		assert.equal(store.get("ghost"), null, "failed new upsert must not remain in memory");
+		assert.equal(store.revision, baselineRev, "failed new upsert must not bump revision");
+
+		await assert.rejects(
+			() => store.upsert({ term: "COPI", quickSummary: "Corrupted partial update." }),
+			/Expected regular file path/,
+		);
+		assert.equal(store.get("copi")?.quickSummary, baselineEntry.quickSummary, "failed update must restore previous entry");
+		assert.equal(store.revision, baselineRev);
+
+		// 2. Failed setMuted must rollback muted flag and revision
+		await assert.rejects(() => store.setMuted("copi", true), /Expected regular file path/);
+		assert.equal(store.get("copi")?.muted, false, "failed setMuted must rollback muted flag");
+		assert.equal(store.revision, baselineRev);
+
+		// 3. Failed delete must rollback deleted entry and revision
+		await assert.rejects(() => store.delete("copi"), /Expected regular file path/);
+		assert.ok(store.get("copi"), "failed delete must keep entry in memory");
+		assert.equal(store.revision, baselineRev);
+
+		// 4. Failed recordLookup must rollback lookupCount, lastLookedUpAt, AND in-memory cooldown!
+		await assert.rejects(() => store.recordLookup("copi"), /Expected regular file path/);
+		assert.equal(store.get("copi")?.lookupCount, 0, "failed recordLookup must rollback lookupCount");
+		assert.equal(store.get("copi")?.lastLookedUpAt, undefined, "failed recordLookup must rollback lastLookedUpAt");
+
+		// 5. Failed updateWatermarks must rollback all watermarks
+		await assert.rejects(
+			() =>
+				store.updateWatermarks({
+					chatId: "chat-fail",
+					chatMessageCount: 5,
+					seededAt: "2026-06-01T10:00:00.000Z",
+					sideChatCounts: { "chat-fail:s1": 3 },
+				}),
+			/Expected regular file path/,
+		);
+		assert.equal(store.getChatMessageWatermark("chat-fail"), 0, "failed updateWatermarks must rollback chatMessages");
+		assert.equal(store.isChatSeeded("chat-fail"), false, "failed updateWatermarks must rollback seededChats");
+		assert.equal(store.getSideChatWatermark("chat-fail", "s1"), 0, "failed updateWatermarks must rollback sideChatMessages");
+
+		// Remove sabotage -> subsequent recordLookup MUST succeed immediately (proving cooldown was rolled back!)
+		fs.rmdirSync(store.backupPath);
+		const afterRecover = await store.recordLookup("copi");
+		assert.equal(afterRecover.recorded, true, "cooldown must not stay poisoned after failed recordLookup");
+		assert.equal(afterRecover.lookupCount, 1);
+	});
+});

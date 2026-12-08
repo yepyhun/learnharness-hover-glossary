@@ -128,6 +128,7 @@ export function mountOverviewView(
 	addBtn.addEventListener("click", () => {
 		openDetailSurface(deps.ctx, {
 			createNew: true,
+			signal,
 			recordLookup: deps.recordLookup,
 			onMutated: () => {
 				void deps.refreshIndex();
@@ -346,6 +347,7 @@ export function mountOverviewView(
 			const openRow = () => {
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
+					signal,
 					recordLookup: deps.recordLookup,
 					onMutated: () => {
 						void deps.refreshIndex();
@@ -399,8 +401,12 @@ export function mountOverviewView(
 			muteBtn.textContent = item.muted ? "Unmute" : "Mute";
 			muteBtn.addEventListener("click", async (ev) => {
 				ev.stopPropagation();
-				await deps.ctx.call("glossary.mute", { slug: item.slug, muted: !item.muted });
-				await deps.refreshIndex();
+				try {
+					await deps.ctx.call("glossary.mute", { slug: item.slug, muted: !item.muted });
+					await deps.refreshIndex();
+				} catch {
+					// Avoid unhandled rejection on failed mute click
+				}
 			});
 			actions.appendChild(muteBtn);
 
@@ -414,6 +420,7 @@ export function mountOverviewView(
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
 					initialEdit: true,
+					signal,
 					recordLookup: deps.recordLookup,
 					onMutated: () => {
 						void deps.refreshIndex();
@@ -431,8 +438,12 @@ export function mountOverviewView(
 				confirmBtn.addEventListener("click", async (ev) => {
 					ev.stopPropagation();
 					confirmingDeleteSlug = null;
-					await deps.ctx.call("glossary.delete", { slug: item.slug });
-					await deps.refreshIndex();
+					try {
+						await deps.ctx.call("glossary.delete", { slug: item.slug });
+						await deps.refreshIndex();
+					} catch {
+						// Avoid unhandled rejection on failed delete click
+					}
 				});
 				actions.appendChild(confirmBtn);
 			} else {

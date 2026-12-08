@@ -5,10 +5,10 @@ import * as path from "node:path";
 import test from "node:test";
 import { GlossaryStore } from "../src/store.ts";
 import {
-	GLOSSARY_AGENT_INSTRUCTIONS,
 	GLOSSARY_AGENT_KINDS,
 	createGlossaryTools,
 } from "../src/tools.ts";
+import * as toolsModule from "../src/tools.ts";
 import { LOOKUP_COOLDOWN_MS } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
@@ -20,9 +20,13 @@ function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 		});
 }
 
-test("glossary tools expose plain JSON Schema and concise instructions", async () => {
+test("glossary tools expose plain JSON Schema, required label, and zero prompt instructions (Rev 3)", async () => {
 	assert.deepEqual(GLOSSARY_AGENT_KINDS, ["teacher", "prober", "practice"]);
-	assert.ok(GLOSSARY_AGENT_INSTRUCTIONS.length > 20 && GLOSSARY_AGENT_INSTRUCTIONS.length <= 240);
+	assert.equal(
+		"GLOSSARY_AGENT_INSTRUCTIONS" in toolsModule,
+		false,
+		"Rev 3 mandates 0 registerInstructions (no GLOSSARY_AGENT_INSTRUCTIONS export)",
+	);
 
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
@@ -33,6 +37,8 @@ test("glossary tools expose plain JSON Schema and concise instructions", async (
 			["glossary_upsert", "glossary_search", "glossary_mute"],
 		);
 		for (const tool of tools) {
+			assert.equal(typeof tool.label, "string");
+			assert.ok(tool.label.trim().length > 0);
 			assert.equal(tool.parameters.type, "object");
 			assert.equal(Object.getOwnPropertySymbols(tool.parameters).length, 0, "must use plain JSON Schema (0 typebox)");
 		}
