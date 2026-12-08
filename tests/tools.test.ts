@@ -173,6 +173,7 @@ test("B-1 & B-2: glossary_upsert schema uses <= 180, expands acronyms, expects d
 		assert.match(props.quickSummary?.description ?? "", /aim for <= 140 chars on regular terms/i);
 		assert.equal(/\boptional\b/i.test(props.detail?.description ?? ""), false, "detail description must not mark detail as optional");
 		assert.match(props.detail?.description ?? "", /always provide/i);
+		assert.match(props.detail?.description ?? "", /broader domain identity/i);
 		assert.match(props.detail?.description ?? "", /expand on quickSummary/i);
 
 		// Overflow quickSummary > 180 with absent or blank detail offloads full text to detail

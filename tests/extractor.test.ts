@@ -685,6 +685,7 @@ test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection de
 		assert.match(prompt, /expanding what the letters stand for/i);
 		assert.match(prompt, /aim for <= 140 chars on regular terms/i);
 		assert.match(prompt, /always include detail/i);
+		assert.match(prompt, /broader domain identity/i);
 		assert.match(prompt, /expand on quickSummary rather than repeating it/i);
 		assert.equal(prompt.includes("optional richer markdown note"), false, "detail must not be marked optional in JSON schema");
 	}

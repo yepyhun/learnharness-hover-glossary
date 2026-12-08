@@ -57,7 +57,7 @@ const UPSERT_SCHEMA = {
 		},
 		detail: {
 			type: "string",
-			description: `Always provide for every substantive entry: fuller Markdown explanation for the clicked full view with exact mechanisms, structural/quantitative facts, and key distinctions — expand on quickSummary rather than repeating it (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
+			description: `Always provide for every substantive entry: fuller Markdown explanation for the clicked full view. Ground detail first in the concept's broader domain identity (overall structure, main roles, mechanisms, and distinctions — never narrow solely to the current turn's angle), then briefly connect lesson-specific context; expand on quickSummary rather than repeating it (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
 		},
 		courseTag: {
 			type: "string",
