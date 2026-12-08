@@ -391,7 +391,7 @@ test("sustained >= 800ms hover fires silent recordLookup with 0 refreshInlineDec
 			inputType: "mouse",
 		});
 		await new Promise((r) => setTimeout(r, TOOLTIP_HOVER_BRIDGE_MS + 150));
-		assert.equal(document.body.querySelector(".cg-tooltip"), null, "tooltip should close after hover bridge + exit");
+		assert.equal(Boolean(document.body.querySelector(".cg-tooltip")), false, "tooltip should close after hover bridge + exit");
 
 		// 3. Warm re-open within 400ms -> 0ms instant open with data-instant="true"
 		dec.onEnter?.({
@@ -414,7 +414,7 @@ test("sustained >= 800ms hover fires silent recordLookup with 0 refreshInlineDec
 		const disposeCoarse = await activateFrontend(coarseHost.ctx, { isFinePointer: () => false });
 		const coarseDec = coarseHost.decorators[0]!;
 		coarseDec.onEnter?.({ element: span, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "mouse" });
-		assert.equal(document.body.querySelector(".cg-tooltip"), null, "coarse pointer must suppress mouse hover tooltip");
+		assert.equal(Boolean(document.body.querySelector(".cg-tooltip")), false, "coarse pointer must suppress mouse hover tooltip");
 		coarseDec.onEnter?.({ element: span, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "keyboard" });
 		assert.ok(document.body.querySelector(".cg-tooltip"), "keyboard focusin must still open tooltip");
 		disposeCoarse();
@@ -474,8 +474,8 @@ test("Detail Surface calls surface.dispose() BEFORE openSideChat with live data-
 		await new Promise((r) => setTimeout(r, 20));
 
 		assert.equal(
-			host.surfaceContainer?.querySelector('[data-action="ask-side-chat"]'),
-			null,
+			Boolean(host.surfaceContainer?.querySelector('[data-action="ask-side-chat"]')),
+			false,
 			"Ask in side-chat MUST be hidden outside /chat/*",
 		);
 		const openSourceBtn = host.surfaceContainer?.querySelector(
@@ -667,7 +667,7 @@ test("BLOCKER #1 regression: createNew ('+ Add concept') transitions to detail v
 			(b) => b.textContent === "Cancel",
 		)!;
 		cancelBtn.click();
-		assert.equal(getSurface(), null, "Cancel on createNew must dispose surface");
+		assert.equal(Boolean(getSurface()), false, "Cancel on createNew must dispose surface");
 
 		// 2. Click "+ Add concept" -> Fill & Submit Save -> MUST exit form into detail view!
 		addBtn.click();
@@ -760,8 +760,8 @@ test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback,
 		assert.equal(tipEl.style.left, "72px", "positionTooltip fallback width must be 320px (400 - 320 - 8 = 72px)");
 
 		// Tooltip footer on non-chat route: NO Details button, Ask about it hidden outside /chat/*, Mute kept
-		assert.equal(tipEl.querySelector('[data-action="details"]'), null, "tooltip must not render redundant Details button");
-		assert.equal(tipEl.querySelector('[data-action="ask-side-chat"]'), null, "Ask about it must be hidden outside /chat/*");
+		assert.equal(Boolean(tipEl.querySelector('[data-action="details"]')), false, "tooltip must not render redundant Details button");
+		assert.equal(Boolean(tipEl.querySelector('[data-action="ask-side-chat"]')), false, "Ask about it must be hidden outside /chat/*");
 		assert.ok(tipEl.querySelector('[data-action="mute"]'), "tooltip must retain Mute button");
 
 		// Switch to /chat/* -> tooltip footer shows "Ask about it" (NO Details), closes immediately & opens side-chat + records lookup
@@ -784,14 +784,14 @@ test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback,
 		});
 		const chatTipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
 		assert.ok(chatTipEl, "tooltip should open on /chat/*");
-		assert.equal(chatTipEl.querySelector('[data-action="details"]'), null, "tooltip must not render Details button on /chat/*");
+		assert.equal(Boolean(chatTipEl.querySelector('[data-action="details"]')), false, "tooltip must not render Details button on /chat/*");
 		const askTipBtn = chatTipEl.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
 		assert.ok(askTipBtn, "tooltip must render Ask about it on /chat/*");
 		assert.equal(askTipBtn.textContent, "Ask about it");
 
 		const lookupsBeforeAsk = host.rpcCalls.filter((c) => c.op === "glossary.recordLookup").length;
 		askTipBtn.click();
-		assert.equal(document.body.querySelector(".cg-tooltip"), null, "clicking Ask about it must close tooltip immediately");
+		assert.equal(Boolean(document.body.querySelector(".cg-tooltip")), false, "clicking Ask about it must close tooltip immediately");
 		assert.equal(host.sideChatCalls.length, 1);
 		assert.equal(host.sideChatCalls[0]!.opts?.sourceMessageId, "msg-tip-77");
 		assert.equal(host.sideChatCalls[0]!.opts?.quote, "COPI");
@@ -958,7 +958,7 @@ test("locale.json overrides from glossary.index customize tooltip, detail surfac
 		const tipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
 		assert.ok(tipEl);
 		assert.equal(tipEl.querySelector(".cg-badge")?.textContent, "Term");
-		assert.equal(tipEl.querySelector('[data-action="details"]'), null);
+		assert.equal(Boolean(tipEl.querySelector('[data-action="details"]')), false, "locale tooltip must not render Details button");
 		const askTipBtn = tipEl.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
 		const muteTipBtn = tipEl.querySelector('[data-action="mute"]') as HTMLButtonElement | null;
 		assert.equal(askTipBtn?.textContent, "Ask tutor");
