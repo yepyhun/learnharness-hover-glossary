@@ -143,7 +143,7 @@ export function createGlossaryTools(
 	const upsertTool: AgentTool = {
 		name: "glossary_upsert",
 		label: "Save Glossary Entry",
-		description: "Create or update a Concept Glossary entry (concept or multi-step process) for inline hover definitions.",
+		description: "Create or update a Hover Glossary entry (concept or multi-step process) for inline hover definitions.",
 		parameters: UPSERT_SCHEMA,
 		async execute(_toolCallId, rawParams, signal) {
 			if (signal?.aborted) throw new Error("Tool call aborted");
@@ -225,7 +225,7 @@ export function createGlossaryTools(
 	const searchTool: AgentTool = {
 		name: "glossary_search",
 		label: "Search Glossary",
-		description: "Search Concept Glossary entries, including learner lookupCount and lastLookedUpAt analytics.",
+		description: "Search Hover Glossary entries, including learner lookupCount and lastLookedUpAt analytics.",
 		parameters: SEARCH_SCHEMA,
 		async execute(_toolCallId, rawParams, signal) {
 			if (signal?.aborted) throw new Error("Tool call aborted");
@@ -332,7 +332,7 @@ export function createGlossaryTools(
 	const muteTool: AgentTool = {
 		name: "glossary_mute",
 		label: "Mute Glossary Entry",
-		description: "Mute or unmute a Concept Glossary term so it is hidden from or restored to inline highlights.",
+		description: "Mute or unmute a Hover Glossary term so it is hidden from or restored to inline highlights.",
 		parameters: MUTE_SCHEMA,
 		async execute(_toolCallId, rawParams, signal) {
 			if (signal?.aborted) throw new Error("Tool call aborted");

@@ -1,5 +1,5 @@
 /**
- * Concept Glossary Detail & Edit Drawer rendered inside ctx.ui.openSurface(...).
+ * Hover Glossary Detail & Edit Drawer rendered inside ctx.ui.openSurface(...).
  *
  * - Context guard (W5): shows "Ask in side-chat" ONLY on /chat/* routes; on non-chat routes
  *   (e.g. /plugins/concept-glossary/overview) hides it and offers ctx.app.openSession(chatId).

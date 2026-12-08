@@ -116,7 +116,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 				manifest: {
 					apiVersion: 1,
 					id: "concept-glossary",
-					name: "Concept Glossary",
+					name: "Hover Glossary",
 					version: "1.0.0",
 					minAppVersion: "0.8.0",
 				},
@@ -242,7 +242,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 				manifest: {
 					apiVersion: 1,
 					id: "concept-glossary",
-					name: "Concept Glossary",
+					name: "Hover Glossary",
 					version: "1.0.0",
 					minAppVersion: "0.8.0",
 				},

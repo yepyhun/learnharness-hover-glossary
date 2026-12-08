@@ -1,5 +1,5 @@
 /**
- * Concept Glossary frontend entrypoint (browser ES module bundle).
+ * Hover Glossary frontend entrypoint (browser ES module bundle).
  *
  * - Registers spoiler-safe inline decorator (returns [] in teaching:prompt / practice:prompt).
  * - Registers SelectionToolbar "+ Glossary" action with validated SVG icon.
@@ -191,7 +191,7 @@ export async function activate(
 		ctx.registerSelectionAction({
 			id: "add-to-glossary",
 			label: "+ Glossary",
-			ariaLabel: "Add selected text to Concept Glossary",
+			ariaLabel: "Add selected text to Hover Glossary",
 			icon: GLOSSARY_ICON_SVG,
 			when(selCtx) {
 				const trimmed = selCtx?.text?.trim() ?? "";
@@ -222,7 +222,7 @@ export async function activate(
 	unregisters.push(
 		ctx.registerView({
 			id: "overview",
-			name: "Glossary",
+			name: "Hover Glossary",
 			mount: (container, mountSignal) =>
 				mountOverviewView(
 					{
@@ -245,7 +245,7 @@ export async function activate(
 	unregisters.push(
 		ctx.registerAction({
 			id: "open-glossary",
-			name: "Glossary",
+			name: "Hover Glossary",
 			icon: GLOSSARY_ICON_SVG,
 			run: () => {
 				ctx.app.openView("overview");

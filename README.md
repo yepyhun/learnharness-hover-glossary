@@ -1,4 +1,4 @@
-# Concept Glossary (`concept-glossary`)
+# Hover Glossary (`concept-glossary`)
 
 Zero-runtime-dependency community plugin for LearnHarness providing language-agnostic inline concept highlighting, instant hover definitions, detail drawers with course history, side-chat integration, automatic background extraction, and lookup analytics.
 
@@ -10,6 +10,10 @@ Zero-runtime-dependency community plugin for LearnHarness providing language-agn
 - **Silent Lookup Tracking:** Tracks sustained hover (`>= 800ms`) and drawer opens with a 30-minute per-slug cooldown without re-rendering settled prose mid-hover; surfaces `"Looked up Nx"` badges (`>= 3`) and a `"Most looked up"` overview filter.
 - **3-Stage Background Extraction:** Seeds from the knowledge graph (0 LLM), pre-seeds new sessions from the opening prompt and plan tree, and coalesces settled turns and side-chat Q&As via watermarked background extraction.
 - **Agent Tools:** Registers `glossary_upsert`, `glossary_search`, and `glossary_mute` for `teacher`, `prober`, and `practice` agents.
+
+## Requirements
+
+- LearnHarness `v0.8.0+` with inline plugin hooks ([PR `#1205`](https://github.com/amosblomqvist/learnharness/pull/1205)).
 
 ## Development
 

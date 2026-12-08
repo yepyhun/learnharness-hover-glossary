@@ -1,5 +1,5 @@
 /**
- * Concept Glossary backend entrypoint (Node CommonJS bundle).
+ * Hover Glossary backend entrypoint (Node CommonJS bundle).
  * Registers RPC handlers, server-event listeners, agent tools, and Stage 1/2/3 extraction.
  */
 import type { PluginBackendContext } from "learnharness-plugin-api";
