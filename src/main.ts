@@ -1,0 +1,296 @@
+/**
+ * Concept Glossary frontend entrypoint (browser ES module bundle).
+ *
+ * - Registers spoiler-safe inline decorator (returns [] in teaching:prompt / practice:prompt).
+ * - Registers SelectionToolbar "+ Glossary" action with validated SVG icon.
+ * - Portals Emil-motion hover tooltip (z-index: 80) with >= 800ms silent lookup tracking.
+ * - Opens Detail Surface drawer on click/Enter with context-aware "Ask in side-chat".
+ * - Registers searchable, paginated Sidebar Overview view + sidebar launcher action.
+ */
+import type {
+	PluginFrontendContext,
+	PluginInlineDecoratorScope,
+	PluginSurfaceProps,
+	PluginWidgetHandle,
+} from "learnharness-plugin-api";
+import { openDetailSurface } from "./detail-surface.ts";
+import { GlossaryMatcher, createGlossaryMatcher } from "./matcher.ts";
+import { mountOverviewView } from "./overview-view.ts";
+import { GlossaryTooltipController } from "./tooltip.ts";
+import {
+	LOOKUP_COOLDOWN_MS,
+	type GlossaryEntry,
+	type GlossaryIndexItem,
+	type GlossaryIndexResponse,
+	type GlossaryRecordLookupResult,
+} from "./types.ts";
+
+/** Strictly safe static SVG icon (passes host SVG hardening). */
+export const GLOSSARY_ICON_SVG =
+	'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><path d="M8 7h6"/><path d="M8 11h8"/></svg>';
+
+export const GLOSSARY_DECORATOR_SCOPES: readonly PluginInlineDecoratorScope[] = [
+	"teaching:settled",
+	"practice:settled",
+];
+
+const SPOILER_PROMPT_SCOPES: ReadonlySet<string> = new Set([
+	"teaching:prompt",
+	"practice:prompt",
+]);
+
+function extractChatIdFromPathname(pathname: string): string | undefined {
+	const match = /^\/chat\/([^/?#]+)/.exec(pathname);
+	return match?.[1];
+}
+
+export interface ActivateFrontendOptions {
+	now?: () => number;
+	isFinePointer?: () => boolean;
+	searchDebounceMs?: number;
+}
+
+export async function activate(
+	ctx: PluginFrontendContext,
+	options: ActivateFrontendOptions = {},
+): Promise<() => void> {
+	const now = options.now ?? (() => Date.now());
+
+	let entriesList: GlossaryIndexItem[] = [];
+	const entriesBySlug = new Map<string, GlossaryIndexItem>();
+	let loadError: string | undefined;
+	let matcher: GlossaryMatcher = createGlossaryMatcher([]);
+	const viewListeners = new Set<() => void>();
+	const localLookupCooldown = new Map<string, number>();
+	let activeSurface: PluginWidgetHandle<PluginSurfaceProps> | null = null;
+	let disposed = false;
+
+	const notifyViews = () => {
+		for (const listener of [...viewListeners]) {
+			try {
+				listener();
+			} catch {
+				// isolate view listener failure
+			}
+		}
+	};
+
+	const applyIndex = (res: GlossaryIndexResponse) => {
+		entriesList = Array.isArray(res.entries) ? res.entries : [];
+		loadError = res.loadError;
+		entriesBySlug.clear();
+		for (const item of entriesList) {
+			entriesBySlug.set(item.slug, item);
+		}
+		matcher = createGlossaryMatcher(entriesList);
+		ctx.refreshInlineDecorators();
+		notifyViews();
+	};
+
+	const refreshIndex = async () => {
+		if (disposed || ctx.signal.aborted) return;
+		try {
+			const res = await ctx.call<GlossaryIndexResponse>("glossary.index");
+			if (disposed || ctx.signal.aborted) return;
+			applyIndex(res);
+		} catch {
+			// Ignore transient load error during activation/resync
+		}
+	};
+
+	/**
+	 * Fire-and-forget SILENT lookup recording (W-R2-1):
+	 * - Frontend 30-min cooldown avoids redundant RPC calls.
+	 * - NEVER calls ctx.refreshInlineDecorators() so active hover tooltips stay mounted!
+	 */
+	const recordLookupSilent = (slug: string) => {
+		if (disposed || ctx.signal.aborted || !slug) return;
+		const nowMs = now();
+		const until = localLookupCooldown.get(slug) ?? 0;
+		if (nowMs < until) return;
+		localLookupCooldown.set(slug, nowMs + LOOKUP_COOLDOWN_MS);
+
+		void ctx
+			.call<GlossaryRecordLookupResult>("glossary.recordLookup", { slug })
+			.then((res) => {
+				if (disposed || ctx.signal.aborted || !res?.recorded) return;
+				const item = entriesBySlug.get(slug);
+				if (item && typeof res.lookupCount === "number") {
+					item.lookupCount = res.lookupCount;
+					if (res.lastLookedUpAt) item.lastLookedUpAt = res.lastLookedUpAt;
+					// Update overview listeners ONLY — NEVER call ctx.refreshInlineDecorators()!
+					notifyViews();
+				}
+			})
+			.catch(() => {
+				// Silent fire-and-forget
+			});
+	};
+
+	const openEntrySurface = (
+		slug: string,
+		trigger?: Parameters<NonNullable<Parameters<PluginFrontendContext["registerInlineDecorator"]>[0]["onActivate"]>>[0],
+	) => {
+		activeSurface?.dispose();
+		activeSurface = openDetailSurface(ctx, {
+			slug,
+			trigger,
+			recordLookup: recordLookupSilent,
+			onMutated: () => {
+				void refreshIndex();
+			},
+		});
+	};
+
+	const tooltip = new GlossaryTooltipController({
+		getEntry: (slug) => entriesBySlug.get(slug),
+		onMute: async (slug) => {
+			await ctx.call("glossary.mute", { slug, muted: true });
+			await refreshIndex();
+		},
+		onOpenDetails: (slug, trigger) => {
+			openEntrySurface(slug, trigger);
+		},
+		onSustainedHover: (slug) => {
+			recordLookupSilent(slug);
+		},
+		now,
+		isFinePointer: options.isFinePointer,
+	});
+
+	const unregisters: Array<() => void> = [];
+
+	// 1. Spoiler-safe inline decorator (Q2A + Q5B)
+	unregisters.push(
+		ctx.registerInlineDecorator({
+			id: "glossary-terms",
+			scopes: GLOSSARY_DECORATOR_SCOPES,
+			match(text, { scope }) {
+				if (SPOILER_PROMPT_SCOPES.has(scope)) return [];
+				return matcher.matchText(text);
+			},
+			onEnter(info) {
+				tooltip.handleEnter(info);
+			},
+			onLeave(info) {
+				tooltip.handleLeave(info);
+			},
+			onActivate(info) {
+				tooltip.closeImmediate();
+				openEntrySurface(info.key, info);
+			},
+		}),
+	);
+
+	// 2. SelectionToolbar "+ Glossary" action
+	unregisters.push(
+		ctx.registerSelectionAction({
+			id: "add-to-glossary",
+			label: "+ Glossary",
+			ariaLabel: "Add selected text to Concept Glossary",
+			icon: GLOSSARY_ICON_SVG,
+			when(selCtx) {
+				const trimmed = selCtx?.text?.trim() ?? "";
+				return trimmed.length >= 2 && trimmed.length <= 500;
+			},
+			async run(selCtx) {
+				const trimmed = selCtx?.text?.trim() ?? "";
+				if (!trimmed) return false;
+				const chatId = selCtx.sessionId || extractChatIdFromPathname(ctx.app.pathname());
+				const res = await ctx.call<{ entry: GlossaryEntry }>("glossary.captureSelection", {
+					text: trimmed,
+					...(chatId ? { chatId } : {}),
+					...(selCtx.sourceMessageId ? { sourceMessageId: selCtx.sourceMessageId } : {}),
+					excerpt: trimmed.slice(0, 400),
+				});
+				if (!disposed && !ctx.signal.aborted) {
+					await refreshIndex();
+					if (res?.entry?.slug) {
+						openEntrySurface(res.entry.slug);
+					}
+				}
+				return true;
+			},
+		}),
+	);
+
+	// 3. Sidebar Overview View + Sidebar Launcher Action
+	unregisters.push(
+		ctx.registerView({
+			id: "overview",
+			name: "Glossary",
+			mount: (container, mountSignal) =>
+				mountOverviewView(
+					{
+						ctx,
+						getSnapshot: () => ({ entries: entriesList, loadError }),
+						subscribe: (listener) => {
+							viewListeners.add(listener);
+							return () => viewListeners.delete(listener);
+						},
+						recordLookup: recordLookupSilent,
+						refreshIndex,
+						searchDebounceMs: options.searchDebounceMs,
+					},
+					container,
+					mountSignal,
+				),
+		}),
+	);
+
+	unregisters.push(
+		ctx.registerAction({
+			id: "open-glossary",
+			name: "Glossary",
+			icon: GLOSSARY_ICON_SVG,
+			run: () => {
+				ctx.app.openView("overview");
+			},
+		}),
+	);
+
+	unregisters.push(
+		ctx.placeAction({
+			id: "concept-glossary-sidebar",
+			actionId: "open-glossary",
+			location: "sidebar",
+		}),
+	);
+
+	// 4. Live backend notifications + reconnect resync
+	unregisters.push(
+		ctx.onNotification((event) => {
+			if (event.topic === "glossary:updated") {
+				void refreshIndex();
+			}
+		}),
+	);
+	unregisters.push(
+		ctx.onResync(() => {
+			void refreshIndex();
+		}),
+	);
+
+	// Initial index load
+	await refreshIndex();
+
+	const dispose = () => {
+		if (disposed) return;
+		disposed = true;
+		tooltip.dispose();
+		activeSurface?.dispose();
+		activeSurface = null;
+		viewListeners.clear();
+		for (let i = unregisters.length - 1; i >= 0; i--) {
+			try {
+				unregisters[i]!();
+			} catch {
+				// best-effort cleanup
+			}
+		}
+	};
+
+	ctx.cleanup(dispose);
+	ctx.signal.addEventListener("abort", dispose, { once: true });
+	return dispose;
+}

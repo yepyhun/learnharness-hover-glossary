@@ -1,0 +1,490 @@
+/**
+ * Language-agnostic O(N) token-level Trie matcher (0 dependencies, 0 language-specific regexes).
+ *
+ * Two complementary buckets resolved by global longest-match-first:
+ * 1. Strict-Code Char Trie: exact case-sensitive match for short acronyms, mixed-case codes,
+ *    and digit/symbol formulas with Unicode alphanumeric boundary guards.
+ * 2. Separator-Aware Folded Token Trie: NFD-folded + lowercase + sharp-S folded tokens
+ *    preserving space vs hyphen transitions, with bounded prefix matching (L >= 5).
+ */
+import type { PluginInlineDecorationRange } from "learnharness-plugin-api";
+import { foldText } from "./types.ts";
+
+export interface MatchableEntry {
+	slug: string;
+	term: string;
+	aliases?: readonly string[];
+	strictCase?: boolean;
+	muted?: boolean;
+}
+
+type SeparatorKind = "none" | "space" | "hyphen" | "other";
+
+interface RawToken {
+	start: number;
+	end: number;
+	folded: string;
+	sepBefore: SeparatorKind;
+}
+
+interface StrictTrieNode {
+	children: Map<string, StrictTrieNode>;
+	slug?: string;
+}
+
+interface PrefixBucketEntry {
+	token: string;
+	node: FoldedTrieNode;
+	maxTailFinal: number;
+	maxTailMid: number;
+}
+
+interface FoldedLookup {
+	exact: Map<string, FoldedTrieNode>;
+	prefix5: Map<string, PrefixBucketEntry[]>;
+}
+
+interface FoldedTrieNode {
+	slug?: string;
+	spaceNext?: FoldedLookup;
+	hyphenNext?: FoldedLookup;
+}
+
+interface MatchCandidate {
+	start: number;
+	end: number;
+	key: string;
+	tailSum: number;
+	isStrict: boolean;
+}
+
+const IS_ALNUM_RE = /[\p{L}\p{N}\p{M}]/u;
+const IS_LOWER_LETTER_RE = /\p{Ll}/u;
+const SPACE_SEP_RE = /^\s+$/;
+const HYPHEN_SEP_RE = /^-$/;
+const RAW_TOKEN_RE = /[\p{L}\p{N}\p{M}+/_]+/gu;
+
+const MIN_PREFIX_STEM_LEN = 5;
+const MAX_FINAL_TAIL = 6;
+const MAX_MID_TAIL = 3;
+const TAIL_RATIO = 0.65;
+
+/**
+ * Auto-strict single-token classifier (Rev 3 contract).
+ * Applies only to single-token codes (no whitespace) unless explicit strictCase === true.
+ */
+export function isStrictCodeTerm(raw: string, explicitStrictCase?: boolean): boolean {
+	const t = raw.trim();
+	if (!t) return false;
+	if (explicitStrictCase === true) return true;
+	if (explicitStrictCase === false) return false;
+	if (/\s/.test(t)) return false;
+
+	// 1. All-caps acronym (2..6 chars): ER, COPI, COPII, SNARE, NADPH, FADH2, M6P, TGN, ATP
+	if (t.length >= 2 && t.length <= 6 && /^[A-Z0-9]+$/.test(t)) return true;
+	// 2. Mixed-case non-initial uppercase (<= 8 chars): dER, mRNA, cAMP, pH, v-SNARE, NaCl
+	if (t.length <= 8 && /[A-Z]/.test(t.slice(1))) return true;
+	// 3. Short digit/symbol formula token excluding plain '-' (<= 8 chars): p53, G1/S, Ca2+, H2O, IL-6
+	if (t.length <= 8 && /[0-9+/_]/.test(t)) return true;
+	return false;
+}
+
+function charAtCodePoint(text: string, index: number): string {
+	if (index < 0 || index >= text.length) return "";
+	const cp = text.codePointAt(index);
+	return cp === undefined ? "" : String.fromCodePoint(cp);
+}
+
+function charBeforeCodePoint(text: string, index: number): string {
+	if (index <= 0 || index > text.length) return "";
+	const code = text.charCodeAt(index - 1);
+	if (code >= 0xdc00 && code <= 0xdfff && index >= 2) {
+		const high = text.charCodeAt(index - 2);
+		if (high >= 0xd800 && high <= 0xdbff) {
+			return text.slice(index - 2, index);
+		}
+	}
+	return text[index - 1] ?? "";
+}
+
+function isAsciiAlnum(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) || // 0-9
+		(code >= 65 && code <= 90) || // A-Z
+		(code >= 97 && code <= 122) // a-z
+	);
+}
+
+function isUnicodeAlnum(ch: string): boolean {
+	if (ch.length === 0) return false;
+	const code = ch.charCodeAt(0);
+	if (code < 128) return isAsciiAlnum(code);
+	return IS_ALNUM_RE.test(ch);
+}
+
+function hasStrictLeftBoundary(text: string, index: number): boolean {
+	if (index === 0) return true;
+	const code = text.charCodeAt(index - 1);
+	if (code < 128) {
+		return !isAsciiAlnum(code) && code !== 45; // '-'
+	}
+	const prev = charBeforeCodePoint(text, index);
+	return !isUnicodeAlnum(prev) && prev !== "-";
+}
+
+function hasStrictRightBoundary(text: string, end: number): boolean {
+	if (end === text.length) return true;
+	const code = text.charCodeAt(end);
+	if (code < 128) {
+		if (code === 45) {
+			if (end + 1 >= text.length) return false;
+			const nextCode = text.charCodeAt(end + 1);
+			if (nextCode < 128) return nextCode >= 97 && nextCode <= 122;
+			return IS_LOWER_LETTER_RE.test(charAtCodePoint(text, end + 1));
+		}
+		return !isAsciiAlnum(code);
+	}
+	const next = charAtCodePoint(text, end);
+	return !isUnicodeAlnum(next);
+}
+
+function classifySeparator(gap: string): SeparatorKind {
+	if (SPACE_SEP_RE.test(gap)) return "space";
+	if (HYPHEN_SEP_RE.test(gap)) return "hyphen";
+	return "other";
+}
+
+function tokenizeRaw(text: string): RawToken[] {
+	const tokens: RawToken[] = [];
+	RAW_TOKEN_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	let prevEnd = -1;
+	while ((match = RAW_TOKEN_RE.exec(text)) !== null) {
+		const raw = match[0];
+		const start = match.index;
+		const end = start + raw.length;
+		const sepBefore: SeparatorKind = prevEnd < 0 ? "none" : classifySeparator(text.slice(prevEnd, start));
+		tokens.push({
+			start,
+			end,
+			folded: foldText(raw),
+			sepBefore,
+		});
+		prevEnd = end;
+	}
+	return tokens;
+}
+
+function createFoldedLookup(): FoldedLookup {
+	return {
+		exact: new Map(),
+		prefix5: new Map(),
+	};
+}
+
+function computeMaxTail(stemLen: number): number {
+	return Math.min(MAX_FINAL_TAIL, Math.floor(stemLen * TAIL_RATIO));
+}
+
+function insertFoldedLookupToken(lookup: FoldedLookup, foldedToken: string): FoldedTrieNode {
+	let node = lookup.exact.get(foldedToken);
+	if (!node) {
+		node = {};
+		lookup.exact.set(foldedToken, node);
+		if (foldedToken.length >= MIN_PREFIX_STEM_LEN) {
+			const key5 = foldedToken.slice(0, MIN_PREFIX_STEM_LEN);
+			const maxTailFinal = computeMaxTail(foldedToken.length);
+			const maxTailMid = Math.min(MAX_MID_TAIL, maxTailFinal);
+			let bucket = lookup.prefix5.get(key5);
+			if (!bucket) {
+				bucket = [];
+				lookup.prefix5.set(key5, bucket);
+			}
+			bucket.push({
+				token: foldedToken,
+				node,
+				maxTailFinal,
+				maxTailMid,
+			});
+		}
+	}
+	return node;
+}
+
+function insertStrictTerm(root: StrictTrieNode, term: string, slug: string): void {
+	let node = root;
+	for (let i = 0; i < term.length; i++) {
+		const ch = term[i]!;
+		let child = node.children.get(ch);
+		if (!child) {
+			child = { children: new Map() };
+			node.children.set(ch, child);
+		}
+		node = child;
+	}
+	if (!node.slug) {
+		node.slug = slug;
+	}
+}
+
+function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string): void {
+	const tokens = tokenizeRaw(rawTerm);
+	if (tokens.length === 0) return;
+	// Reject terms with unsupported internal punctuation separators (e.g. "foo. bar").
+	for (let i = 1; i < tokens.length; i++) {
+		const sep = tokens[i]!.sepBefore;
+		if (sep !== "space" && sep !== "hyphen") return;
+	}
+	let currentLookup = rootLookup;
+	let node: FoldedTrieNode | undefined;
+	for (let i = 0; i < tokens.length; i++) {
+		const tok = tokens[i]!;
+		if (i > 0) {
+			if (!node) return;
+			if (tok.sepBefore === "space") {
+				currentLookup = node.spaceNext ?? (node.spaceNext = createFoldedLookup());
+			} else if (tok.sepBefore === "hyphen") {
+				currentLookup = node.hyphenNext ?? (node.hyphenNext = createFoldedLookup());
+			} else {
+				return;
+			}
+		}
+		node = insertFoldedLookupToken(currentLookup, tok.folded);
+	}
+	if (node && !node.slug) {
+		node.slug = slug;
+	}
+}
+
+function hasOverlap(accepted: readonly MatchCandidate[], start: number, end: number): boolean {
+	// Binary search in accepted intervals sorted by start ascending.
+	let lo = 0;
+	let hi = accepted.length - 1;
+	let pos = accepted.length;
+	while (lo <= hi) {
+		const mid = (lo + hi) >>> 1;
+		if (accepted[mid]!.start >= start) {
+			pos = mid;
+			hi = mid - 1;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	if (pos > 0 && accepted[pos - 1]!.end > start) return true;
+	if (pos < accepted.length && accepted[pos]!.start < end) return true;
+	return false;
+}
+
+function insertAcceptedSorted(accepted: MatchCandidate[], candidate: MatchCandidate): void {
+	let lo = 0;
+	let hi = accepted.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (accepted[mid]!.start < candidate.start) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	accepted.splice(lo, 0, candidate);
+}
+
+export class GlossaryMatcher {
+	private readonly strictRoot: StrictTrieNode = { children: new Map() };
+	private readonly foldedRoot: FoldedLookup = createFoldedLookup();
+	private readonly hasStrictEntries: boolean;
+	private readonly hasFoldedEntries: boolean;
+
+	constructor(entries: readonly MatchableEntry[]) {
+		let strictCount = 0;
+		let foldedCount = 0;
+
+		for (const entry of entries) {
+			if (entry.muted) continue;
+			const slug = entry.slug;
+			if (!slug) continue;
+
+			const surfaceForms: string[] = [];
+			if (entry.term && entry.term.trim()) {
+				surfaceForms.push(entry.term.trim());
+			}
+			if (entry.aliases) {
+				for (const alias of entry.aliases) {
+					if (typeof alias === "string" && alias.trim()) {
+						surfaceForms.push(alias.trim());
+					}
+				}
+			}
+
+			for (const surface of surfaceForms) {
+				if (surface.length < 2) continue;
+				if (isStrictCodeTerm(surface, entry.strictCase)) {
+					insertStrictTerm(this.strictRoot, surface, slug);
+					strictCount++;
+				} else {
+					insertFoldedTerm(this.foldedRoot, surface, slug);
+					foldedCount++;
+				}
+			}
+		}
+
+		this.hasStrictEntries = strictCount > 0;
+		this.hasFoldedEntries = foldedCount > 0;
+	}
+
+	matchText(text: string): PluginInlineDecorationRange[] {
+		if (!text || (!this.hasStrictEntries && !this.hasFoldedEntries)) return [];
+
+		const candidates: MatchCandidate[] = [];
+
+		if (this.hasStrictEntries) {
+			this.scanStrict(text, candidates);
+		}
+		if (this.hasFoldedEntries) {
+			this.scanFolded(text, candidates);
+		}
+
+		if (candidates.length === 0) return [];
+
+		// Global longest-match-first: charLen DESC, tailSum ASC, strict > folded, start ASC.
+		candidates.sort((a, b) => {
+			const lenDiff = (b.end - b.start) - (a.end - a.start);
+			if (lenDiff !== 0) return lenDiff;
+			if (a.tailSum !== b.tailSum) return a.tailSum - b.tailSum;
+			if (a.isStrict !== b.isStrict) return a.isStrict ? -1 : 1;
+			if (a.start !== b.start) return a.start - b.start;
+			return a.key.localeCompare(b.key);
+		});
+
+		const accepted: MatchCandidate[] = [];
+		for (const cand of candidates) {
+			if (cand.start < 0 || cand.end > text.length || cand.start >= cand.end) continue;
+			if (hasOverlap(accepted, cand.start, cand.end)) continue;
+			insertAcceptedSorted(accepted, cand);
+		}
+
+		return accepted.map((span) => ({
+			start: span.start,
+			end: span.end,
+			key: span.key,
+		}));
+	}
+
+	private scanStrict(text: string, out: MatchCandidate[]): void {
+		const rootChildren = this.strictRoot.children;
+		const len = text.length;
+		for (let i = 0; i < len; i++) {
+			const first = rootChildren.get(text[i]!);
+			if (!first) continue;
+			if (!hasStrictLeftBoundary(text, i)) continue;
+
+			let node: StrictTrieNode | undefined = first;
+			let j = i + 1;
+			while (node) {
+				if (node.slug && hasStrictRightBoundary(text, j)) {
+					out.push({
+						start: i,
+						end: j,
+						key: node.slug,
+						tailSum: 0,
+						isStrict: true,
+					});
+				}
+				if (j >= len) break;
+				node = node.children.get(text[j]!);
+				j++;
+			}
+		}
+	}
+
+	private scanFolded(text: string, out: MatchCandidate[]): void {
+		const tokens = tokenizeRaw(text);
+		const n = tokens.length;
+		if (n === 0) return;
+
+		for (let i = 0; i < n; i++) {
+			const startOffset = tokens[i]!.start;
+			this.walkFolded(tokens, i, startOffset, this.foldedRoot, 0, out);
+		}
+	}
+
+	private walkFolded(
+		tokens: readonly RawToken[],
+		idx: number,
+		startOffset: number,
+		lookup: FoldedLookup,
+		tailSoFar: number,
+		out: MatchCandidate[],
+	): void {
+		const tok = tokens[idx]!;
+		const folded = tok.folded;
+
+		// 1. Exact token match (tail = 0)
+		const exactNode = lookup.exact.get(folded);
+		if (exactNode) {
+			if (exactNode.slug) {
+				out.push({
+					start: startOffset,
+					end: tok.end,
+					key: exactNode.slug,
+					tailSum: tailSoFar,
+					isStrict: false,
+				});
+			}
+			this.advanceFolded(tokens, idx, startOffset, exactNode, tailSoFar, out);
+		}
+
+		// 2. Bounded prefix match (stemLen >= 5, strictly longer token than stem)
+		if (folded.length > MIN_PREFIX_STEM_LEN) {
+			const bucket = lookup.prefix5.get(folded.slice(0, MIN_PREFIX_STEM_LEN));
+			if (bucket) {
+				for (let b = 0; b < bucket.length; b++) {
+					const item = bucket[b]!;
+					if (folded.length <= item.token.length) continue;
+					const tail = folded.length - item.token.length;
+					if (tail > item.maxTailFinal) continue;
+					if (!folded.startsWith(item.token)) continue;
+
+					const nextTailSum = tailSoFar + tail;
+					if (item.node.slug) {
+						out.push({
+							start: startOffset,
+							end: tok.end,
+							key: item.node.slug,
+							tailSum: nextTailSum,
+							isStrict: false,
+						});
+					}
+					if (tail <= item.maxTailMid) {
+						this.advanceFolded(tokens, idx, startOffset, item.node, nextTailSum, out);
+					}
+				}
+			}
+		}
+	}
+
+	private advanceFolded(
+		tokens: readonly RawToken[],
+		idx: number,
+		startOffset: number,
+		node: FoldedTrieNode,
+		tailSoFar: number,
+		out: MatchCandidate[],
+	): void {
+		const nextIdx = idx + 1;
+		if (nextIdx >= tokens.length) return;
+		const sep = tokens[nextIdx]!.sepBefore;
+		const nextLookup =
+			sep === "space"
+				? node.spaceNext
+				: sep === "hyphen"
+					? node.hyphenNext
+					: undefined;
+		if (!nextLookup) return;
+		this.walkFolded(tokens, nextIdx, startOffset, nextLookup, tailSoFar, out);
+	}
+}
+
+export function createGlossaryMatcher(entries: readonly MatchableEntry[]): GlossaryMatcher {
+	return new GlossaryMatcher(entries);
+}

@@ -1,0 +1,599 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import test from "node:test";
+import { parseHTML } from "linkedom";
+import type {
+	PluginFrontendContext,
+	PluginInlineDecorator,
+	PluginNotification,
+	PluginOpenSideChatOptions,
+	PluginSelectionAction,
+	PluginSurfaceProps,
+	PluginView,
+} from "learnharness-plugin-api";
+import { GLOSSARY_ICON_SVG, activate as activateFrontend } from "../src/main.ts";
+import { OVERVIEW_PAGE_SIZE, filterAndSortOverviewEntries } from "../src/overview-view.ts";
+import {
+	TOOLTIP_COLD_DELAY_MS,
+	TOOLTIP_HOVER_BRIDGE_MS,
+	TOOLTIP_LOOKUP_DWELL_MS,
+} from "../src/tooltip.ts";
+import type { GlossaryEntry, GlossaryIndexItem } from "../src/types.ts";
+
+async function withDom(fn: (dom: ReturnType<typeof parseHTML>) => void | Promise<void>): Promise<void> {
+	const dom = parseHTML("<!doctype html><html><body></body></html>");
+	const g = globalThis as Record<string, unknown>;
+	const saved: Record<string, unknown> = {
+		window: g.window,
+		document: g.document,
+		HTMLElement: g.HTMLElement,
+		Node: g.Node,
+		Event: g.Event,
+		CustomEvent: g.CustomEvent,
+	};
+	g.window = dom.window;
+	g.document = dom.document;
+	g.HTMLElement = dom.HTMLElement;
+	g.Node = dom.Node;
+	g.Event = dom.Event;
+	g.CustomEvent = dom.CustomEvent;
+	Object.defineProperty(dom.window, "innerWidth", { value: 1024, configurable: true });
+	Object.defineProperty(dom.window, "innerHeight", { value: 768, configurable: true });
+	try {
+		await fn(dom);
+	} finally {
+		for (const [k, v] of Object.entries(saved)) {
+			if (v === undefined) delete g[k];
+			else g[k] = v;
+		}
+	}
+}
+
+interface MockHostHarness {
+	ctx: PluginFrontendContext;
+	controller: AbortController;
+	decorators: PluginInlineDecorator[];
+	selectionActions: PluginSelectionAction[];
+	views: Map<string, PluginView>;
+	refreshInlineCount: number;
+	sideChatCalls: Array<{ order: number; opts?: PluginOpenSideChatOptions }>;
+	surfaceDisposeCalls: number[];
+	openSessionCalls: string[];
+	rpcCalls: Array<{ op: string; input: unknown }>;
+	surfaceContainer: HTMLElement | null;
+	setPathname(p: string): void;
+	emitNotification(topic: string, data?: unknown): void;
+}
+
+function createMockFrontendHost(options: {
+	pathname?: string;
+	entries: GlossaryEntry[];
+	loadError?: string;
+}): MockHostHarness {
+	const controller = new AbortController();
+	let pathname = options.pathname ?? "/chat/chat-bio-1";
+	const decorators: PluginInlineDecorator[] = [];
+	const selectionActions: PluginSelectionAction[] = [];
+	const views = new Map<string, PluginView>();
+	const notifListeners = new Set<(e: PluginNotification) => void>();
+	const rpcCalls: Array<{ op: string; input: unknown }> = [];
+	const sideChatCalls: Array<{ order: number; opts?: PluginOpenSideChatOptions }> = [];
+	const surfaceDisposeCalls: number[] = [];
+	const openSessionCalls: string[] = [];
+	let seq = 0;
+
+	const entryMap = new Map<string, GlossaryEntry>(options.entries.map((e) => [e.slug, structuredClone(e)]));
+
+	const harness: MockHostHarness = {
+		ctx: null as unknown as PluginFrontendContext,
+		controller,
+		decorators,
+		selectionActions,
+		views,
+		refreshInlineCount: 0,
+		sideChatCalls,
+		surfaceDisposeCalls,
+		openSessionCalls,
+		rpcCalls,
+		surfaceContainer: null,
+		setPathname(p: string) {
+			pathname = p;
+		},
+		emitNotification(topic: string, data?: unknown) {
+			for (const l of notifListeners) {
+				l({ pluginId: "concept-glossary", topic, data });
+			}
+		},
+	};
+
+	const toIndex = (e: GlossaryEntry): GlossaryIndexItem => ({
+		slug: e.slug,
+		term: e.term,
+		kind: e.kind,
+		aliases: [...e.aliases],
+		...(e.strictCase !== undefined ? { strictCase: e.strictCase } : {}),
+		quickSummary: e.quickSummary,
+		courseTags: Array.from(new Set([...e.detailsByCourse.map((d) => d.courseTag), ...e.sources.map((s) => s.courseTag).filter((x): x is string => Boolean(x))])),
+		muted: e.muted,
+		lookupCount: e.lookupCount,
+		...(e.lastLookedUpAt ? { lastLookedUpAt: e.lastLookedUpAt } : {}),
+		updatedAt: e.updatedAt,
+	});
+
+	harness.ctx = {
+		manifest: {
+			apiVersion: 1,
+			id: "concept-glossary",
+			name: "Concept Glossary",
+			version: "1.0.0",
+			minAppVersion: "0.8.0",
+		},
+		signal: controller.signal,
+		cleanup: () => undefined,
+		registerView: (view) => {
+			views.set(view.id, view);
+			return () => views.delete(view.id);
+		},
+		registerAction: () => () => undefined,
+		placeAction: () => () => undefined,
+		refreshActions: () => undefined,
+		registerInlineDecorator: (dec) => {
+			decorators.push(dec);
+			return () => {
+				const idx = decorators.indexOf(dec);
+				if (idx >= 0) decorators.splice(idx, 1);
+			};
+		},
+		refreshInlineDecorators: () => {
+			harness.refreshInlineCount++;
+		},
+		registerSelectionAction: (action) => {
+			selectionActions.push(action);
+			return () => {
+				const idx = selectionActions.indexOf(action);
+				if (idx >= 0) selectionActions.splice(idx, 1);
+			};
+		},
+		ui: {
+			mountMarkdown: (container, props) => {
+				container.textContent = props.text;
+				return {
+					update: (next) => {
+						if (next.text !== undefined) container.textContent = next.text;
+					},
+					dispose: () => {
+						container.textContent = "";
+					},
+				};
+			},
+			openSurface: (props: PluginSurfaceProps) => {
+				const mountCtrl = new AbortController();
+				const hostDiv = document.createElement("div");
+				hostDiv.setAttribute("data-surface-title", props.title);
+				document.body.appendChild(hostDiv);
+				harness.surfaceContainer = hostDiv;
+				let cleanupFn: (() => void) | undefined;
+				if (typeof props.content === "function") {
+					const ret = props.content(hostDiv, mountCtrl.signal);
+					if (typeof ret === "function") cleanupFn = ret;
+				} else {
+					hostDiv.appendChild(props.content);
+				}
+				let disposed = false;
+				return {
+					update: (next) => {
+						if (next.title) hostDiv.setAttribute("data-surface-title", next.title);
+					},
+					dispose: () => {
+						if (disposed) return;
+						disposed = true;
+						harness.surfaceDisposeCalls.push(++seq);
+						mountCtrl.abort();
+						cleanupFn?.();
+						hostDiv.remove();
+						if (harness.surfaceContainer === hostDiv) harness.surfaceContainer = null;
+					},
+				};
+			},
+		},
+		call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			rpcCalls.push({ op, input });
+			if (op === "glossary.index") {
+				return {
+					revision: 1,
+					entries: Array.from(entryMap.values()).map(toIndex),
+					...(options.loadError ? { loadError: options.loadError } : {}),
+				} as T;
+			}
+			if (op === "glossary.get") {
+				const slug = (input as { slug: string }).slug;
+				return { entry: entryMap.get(slug) ?? null } as T;
+			}
+			if (op === "glossary.recordLookup") {
+				const slug = (input as { slug: string }).slug;
+				const e = entryMap.get(slug);
+				if (!e) return { recorded: false, reason: "not_found" } as T;
+				e.lookupCount += 1;
+				e.lastLookedUpAt = "2026-07-01T12:00:00.000Z";
+				return { recorded: true, lookupCount: e.lookupCount, lastLookedUpAt: e.lastLookedUpAt } as T;
+			}
+			if (op === "glossary.mute") {
+				const { slug, muted } = input as { slug: string; muted: boolean };
+				const e = entryMap.get(slug)!;
+				e.muted = muted;
+				return { entry: e, revision: 2 } as T;
+			}
+			if (op === "glossary.delete") {
+				const { slug } = input as { slug: string };
+				const existed = entryMap.delete(slug);
+				return { deleted: existed, revision: 3 } as T;
+			}
+			if (op === "glossary.captureSelection") {
+				const text = (input as { text: string }).text;
+				const slug = text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+				const created: GlossaryEntry = {
+					slug,
+					term: text,
+					kind: "concept",
+					aliases: [],
+					quickSummary: `Captured: ${text}`,
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-07-01T12:00:00.000Z",
+					updatedAt: "2026-07-01T12:00:00.000Z",
+				};
+				entryMap.set(slug, created);
+				return { entry: created, created: true, revision: 4 } as T;
+			}
+			throw new Error(`Unexpected RPC: ${op}`);
+		},
+		onNotification: (listener) => {
+			notifListeners.add(listener);
+			return () => notifListeners.delete(listener);
+		},
+		onAppEvent: () => () => undefined,
+		onResync: () => () => undefined,
+		app: {
+			pathname: () => pathname,
+			openSession: (id) => openSessionCalls.push(id),
+			openHome: () => undefined,
+			openView: () => undefined,
+			openSettings: () => undefined,
+			openSideChat: (opts) => {
+				sideChatCalls.push({ order: ++seq, opts });
+				return true;
+			},
+		},
+	};
+
+	return harness;
+}
+
+const SAMPLE_COPI: GlossaryEntry = {
+	slug: "copi",
+	term: "COPI",
+	kind: "concept",
+	aliases: [],
+	quickSummary: "Retrograde vesicle coat complex returning proteins from Golgi to ER.",
+	detailsByCourse: [
+		{ courseTag: "Cell Biology", markdown: "Recruited by **Arf1-GTP**.", updatedAt: "2026-07-01T10:00:00.000Z" },
+	],
+	sources: [
+		{ chatId: "chat-origin", messageId: "msg-orig-1", chatTitle: "Organelle Traffic", addedAt: "2026-07-01T10:00:00.000Z" },
+	],
+	muted: false,
+	lookupCount: 4,
+	lastLookedUpAt: "2026-07-01T11:00:00.000Z",
+	createdAt: "2026-07-01T09:00:00.000Z",
+	updatedAt: "2026-07-01T11:00:00.000Z",
+};
+
+test("spoiler guard returns [] on prompt scopes and highlights every occurrence in settled scopes", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const dispose = await activateFrontend(host.ctx);
+
+		const dec = host.decorators[0]!;
+		assert.deepEqual(dec.scopes, ["teaching:settled", "practice:settled"]);
+
+		// Q5B: highlights EVERY occurrence in settled scopes
+		const settled = dec.match("COPI vesicles return via COPI coats.", { scope: "teaching:settled" });
+		assert.equal(settled.length, 2);
+		assert.equal(dec.match("COPI vesicles.", { scope: "practice:settled" }).length, 1);
+
+		// Q2A: spoiler-safe defense-in-depth -> 0 spans in prompt scopes
+		assert.deepEqual(dec.match("COPI vesicles.", { scope: "teaching:prompt" }), []);
+		assert.deepEqual(dec.match("COPI vesicles.", { scope: "practice:prompt" }), []);
+
+		dispose();
+	});
+});
+
+test("sustained >= 800ms hover fires silent recordLookup with 0 refreshInlineDecorators; early leave cancels timer", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		const dec = host.decorators[0]!;
+		const span = document.createElement("span");
+		document.body.appendChild(span);
+
+		const refreshBeforeHover = host.refreshInlineCount;
+
+		// 1. Short hover (< 800ms) -> cancelled on leave -> 0 recordLookup calls
+		dec.onEnter?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, TOOLTIP_COLD_DELAY_MS + 60));
+		assert.ok(document.body.querySelector(".cg-tooltip"), "tooltip should mount after 180ms");
+		dec.onLeave?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, TOOLTIP_LOOKUP_DWELL_MS + 50));
+		assert.equal(
+			host.rpcCalls.filter((c) => c.op === "glossary.recordLookup").length,
+			0,
+			"leaving before 800ms must cancel lookup timer",
+		);
+
+		// 2. Sustained hover >= 800ms -> silent recordLookup, 0 refreshInlineDecorators, tooltip stays mounted!
+		dec.onEnter?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, TOOLTIP_COLD_DELAY_MS + TOOLTIP_LOOKUP_DWELL_MS + 120));
+		const lookupCalls = host.rpcCalls.filter((c) => c.op === "glossary.recordLookup");
+		assert.equal(lookupCalls.length, 1);
+		assert.deepEqual(lookupCalls[0]!.input, { slug: "copi" });
+		assert.equal(
+			host.refreshInlineCount,
+			refreshBeforeHover,
+			"recordLookup must be SILENT (0 refreshInlineDecorators calls mid-hover)",
+		);
+		assert.ok(document.body.querySelector(".cg-tooltip"), "tooltip must stay mounted after silent recordLookup");
+
+		// Wait past hover bridge + close
+		dec.onLeave?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, TOOLTIP_HOVER_BRIDGE_MS + 150));
+		assert.equal(document.body.querySelector(".cg-tooltip"), null, "tooltip should close after hover bridge + exit");
+
+		// 3. Warm re-open within 400ms -> 0ms instant open with data-instant="true"
+		dec.onEnter?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		const warmTip = document.body.querySelector(".cg-tooltip");
+		assert.ok(warmTip, "warm re-open within 400ms must mount immediately (0ms)");
+		assert.equal(warmTip.getAttribute("data-instant"), "true");
+		assert.equal((warmTip as HTMLElement).style.zIndex, "80");
+
+		// 4. Touch inputType suppresses hover tooltip while keyboard focus still opens
+		dec.onLeave?.({ element: span, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "mouse" });
+		dispose();
+
+		const coarseHost = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const disposeCoarse = await activateFrontend(coarseHost.ctx, { isFinePointer: () => false });
+		const coarseDec = coarseHost.decorators[0]!;
+		coarseDec.onEnter?.({ element: span, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "mouse" });
+		assert.equal(document.body.querySelector(".cg-tooltip"), null, "coarse pointer must suppress mouse hover tooltip");
+		coarseDec.onEnter?.({ element: span, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "keyboard" });
+		assert.ok(document.body.querySelector(".cg-tooltip"), "keyboard focusin must still open tooltip");
+		disposeCoarse();
+	});
+});
+
+test("Detail Surface calls surface.dispose() BEFORE openSideChat with live data-source-message-id, and hides on Overview", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({
+			pathname: "/chat/chat-live-42",
+			entries: [SAMPLE_COPI],
+		});
+		const dispose = await activateFrontend(host.ctx);
+		const dec = host.decorators[0]!;
+
+		// Live DOM message wrapper with data-source-message-id
+		const msgWrapper = document.createElement("div");
+		msgWrapper.setAttribute("data-source-message-id", "live-msg-99");
+		const span = document.createElement("span");
+		span.textContent = "COPI";
+		msgWrapper.appendChild(span);
+		document.body.appendChild(msgWrapper);
+
+		dec.onActivate?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		// Allow async glossary.get to resolve & render
+		await new Promise((r) => setTimeout(r, 20));
+
+		const askBtn = host.surfaceContainer?.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
+		assert.ok(askBtn, "Ask in side-chat button must be visible on /chat/*");
+		askBtn.click();
+
+		assert.equal(host.surfaceDisposeCalls.length, 1);
+		assert.equal(host.sideChatCalls.length, 1);
+		assert.ok(
+			host.surfaceDisposeCalls[0]! < host.sideChatCalls[0]!.order,
+			"surface.dispose() MUST run BEFORE ctx.app.openSideChat()",
+		);
+		assert.equal(host.sideChatCalls[0]!.opts?.sourceMessageId, "live-msg-99");
+		assert.equal(host.sideChatCalls[0]!.opts?.quote, "COPI");
+		assert.ok(host.sideChatCalls[0]!.opts?.draft?.includes("COPI"));
+
+		// Context guard (W5): switch to Overview route -> hides Ask in side-chat, shows Open source chat
+		host.setPathname("/plugins/concept-glossary/overview");
+		dec.onActivate?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+
+		assert.equal(
+			host.surfaceContainer?.querySelector('[data-action="ask-side-chat"]'),
+			null,
+			"Ask in side-chat MUST be hidden outside /chat/*",
+		);
+		const openSourceBtn = host.surfaceContainer?.querySelector(
+			'[data-action="open-source-session"]',
+		) as HTMLButtonElement | null;
+		assert.ok(openSourceBtn, "Open source chat button must appear outside /chat/*");
+		openSourceBtn.click();
+		assert.deepEqual(host.openSessionCalls, ["chat-origin"]);
+
+		dispose();
+	});
+});
+
+test("SelectionAction '+ Glossary' uses safe SVG and captures selection", async () => {
+	// Verify SVG passes strict Core hardening checks
+	assert.ok(GLOSSARY_ICON_SVG.trim().startsWith("<svg"));
+	for (const forbidden of [/<script/i, /\bon\w+\s*=/i, /javascript:/i, /data:/i, /<foreignObject/i, /<iframe/i, /<object/i, /<embed/i]) {
+		assert.equal(forbidden.test(GLOSSARY_ICON_SVG), false, `SVG failed security check: ${forbidden}`);
+	}
+
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [] });
+		const dispose = await activateFrontend(host.ctx);
+
+		const action = host.selectionActions.find((a) => a.id === "add-to-glossary");
+		assert.ok(action);
+		assert.equal(action.label, "+ Glossary");
+
+		const selBase = {
+			sourceMessageId: "m-5",
+			sessionId: "chat-bio-1",
+			sessionKind: "teaching" as const,
+			selector: { text: "Sar1 GTPase", start: 0, end: 11, prefix: "", suffix: "" },
+		};
+		assert.equal(action.when?.({ ...selBase, text: "x" }), false);
+		assert.equal(action.when?.({ ...selBase, text: "Sar1 GTPase" }), true);
+
+		const handled = await action.run({ ...selBase, text: "Sar1 GTPase" });
+		assert.equal(handled, true);
+		const capCall = host.rpcCalls.find((c) => c.op === "glossary.captureSelection");
+		assert.ok(capCall);
+		assert.equal((capCall.input as { text: string }).text, "Sar1 GTPase");
+		assert.equal((capCall.input as { chatId: string }).chatId, "chat-bio-1");
+		assert.equal((capCall.input as { sourceMessageId: string }).sourceMessageId, "m-5");
+
+		dispose();
+	});
+});
+
+test("Overview view: 0 / 1 / 500 entries pagination, Most looked up (>=3) sort, break-ui, and styles.css cascade", async () => {
+	// Verify CSS cascade invariant: [data-instant="true"] appears AFTER @media (prefers-reduced-motion: reduce)
+	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
+	const reducedIdx = cssText.indexOf("@media (prefers-reduced-motion: reduce)");
+	const instantIdx = cssText.indexOf('.cg-tooltip[data-instant="true"]');
+	assert.ok(reducedIdx > 0 && instantIdx > reducedIdx, "data-instant rule MUST follow prefers-reduced-motion media query");
+	assert.equal(/transition\s*:\s*all\b/i.test(cssText), false, "must NEVER use transition: all");
+	assert.equal(/scale\(0\)/i.test(cssText), false, "must NEVER animate from scale(0)");
+
+	// Pure filter & sort verification for Most looked up (>= 3, lookupCount DESC, lastLookedUpAt DESC)
+	const sortInput: GlossaryIndexItem[] = [
+		{ slug: "a", term: "Low", kind: "concept", aliases: [], quickSummary: "s", courseTags: [], muted: false, lookupCount: 2, updatedAt: "2026-07-01T00:00:00.000Z" },
+		{ slug: "b", term: "OldHigh", kind: "concept", aliases: [], quickSummary: "s", courseTags: [], muted: false, lookupCount: 5, lastLookedUpAt: "2026-07-01T08:00:00.000Z", updatedAt: "2026-07-01T00:00:00.000Z" },
+		{ slug: "c", term: "NewHigh", kind: "concept", aliases: [], quickSummary: "s", courseTags: [], muted: false, lookupCount: 5, lastLookedUpAt: "2026-07-01T12:00:00.000Z", updatedAt: "2026-07-01T00:00:00.000Z" },
+		{ slug: "d", term: "Top", kind: "concept", aliases: [], quickSummary: "s", courseTags: [], muted: false, lookupCount: 9, lastLookedUpAt: "2026-07-01T07:00:00.000Z", updatedAt: "2026-07-01T00:00:00.000Z" },
+		{ slug: "e", term: "MutedTop", kind: "concept", aliases: [], quickSummary: "s", courseTags: [], muted: true, lookupCount: 12, lastLookedUpAt: "2026-07-01T13:00:00.000Z", updatedAt: "2026-07-01T00:00:00.000Z" },
+	];
+	const most = filterAndSortOverviewEntries(sortInput, { mode: "most_looked_up", search: "", courseTag: "all" });
+	assert.deepEqual(
+		most.map((x) => x.slug),
+		["d", "c", "b"],
+	);
+
+	// DOM stress test: 0 entries -> empty CTA, 1 entry -> "1 concept", 500 entries -> paginated 50/page + Most looked up filter
+	await withDom(async () => {
+		// Case A: 0 entries
+		const host0 = createMockFrontendHost({ pathname: "/plugins/concept-glossary/overview", entries: [], loadError: "Recovered from backup." });
+		const dispose0 = await activateFrontend(host0.ctx, { searchDebounceMs: 0 });
+		const container0 = document.createElement("div");
+		document.body.appendChild(container0);
+		const mountCtrl0 = new AbortController();
+		host0.views.get("overview")!.mount(container0, mountCtrl0.signal);
+		assert.equal(container0.querySelector('[data-testid="overview-count"]')?.textContent, "0 concepts");
+		assert.ok(container0.querySelector('[data-testid="overview-empty"]'));
+		assert.ok(container0.querySelector('[role="alert"]')?.textContent?.includes("Recovered"));
+		mountCtrl0.abort();
+		dispose0();
+
+		// Case B: 1 entry -> singular "1 concept"
+		const host1 = createMockFrontendHost({ pathname: "/plugins/concept-glossary/overview", entries: [SAMPLE_COPI] });
+		const dispose1 = await activateFrontend(host1.ctx, { searchDebounceMs: 0 });
+		const container1 = document.createElement("div");
+		document.body.appendChild(container1);
+		const mountCtrl1 = new AbortController();
+		host1.views.get("overview")!.mount(container1, mountCtrl1.signal);
+		assert.equal(container1.querySelector('[data-testid="overview-count"]')?.textContent, "1 concept");
+		mountCtrl1.abort();
+		dispose1();
+
+		// Case C: 500 entries (including ultra-long IUPAC chemical name)
+		const manyEntries: GlossaryEntry[] = Array.from({ length: 500 }, (_, i) => ({
+			slug: `term-${i}`,
+			term: i === 0 ? "2-amino-3-(4-hydroxyphenyl)propanoicacidlongunbreakablechemicalname".repeat(3) : `Term ${i}`,
+			kind: i % 3 === 0 ? "process" : "concept",
+			aliases: [],
+			quickSummary: `Summary for term ${i}.`,
+			detailsByCourse: i % 2 === 0 ? [{ courseTag: "Biochemistry", markdown: "Details", updatedAt: "2026-07-01T00:00:00.000Z" }] : [],
+			sources: [],
+			muted: false,
+			lookupCount: i < 5 ? 3 + i : 0,
+			lastLookedUpAt: i < 5 ? `2026-07-01T10:0${i}:00.000Z` : undefined,
+			createdAt: "2026-07-01T00:00:00.000Z",
+			updatedAt: `2026-07-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+		}));
+
+		const host500 = createMockFrontendHost({ pathname: "/plugins/concept-glossary/overview", entries: manyEntries });
+		const dispose500 = await activateFrontend(host500.ctx, { searchDebounceMs: 0 });
+		const container500 = document.createElement("div");
+		document.body.appendChild(container500);
+		const mountCtrl500 = new AbortController();
+		host500.views.get("overview")!.mount(container500, mountCtrl500.signal);
+
+		assert.equal(container500.querySelector('[data-testid="overview-count"]')?.textContent, "500 concepts");
+		assert.equal(container500.querySelectorAll(".cg-overview-row").length, OVERVIEW_PAGE_SIZE);
+		assert.ok(container500.querySelector('[data-testid="overview-pagination"]')?.textContent?.includes("Page 1 of 10"));
+
+		// Switch to "Most looked up" filter -> only the 5 entries with lookupCount >= 3, sorted DESC
+		const mostBtn = container500.querySelector('[data-filter="most_looked_up"]') as HTMLButtonElement;
+		mostBtn.click();
+		const rows = Array.from(container500.querySelectorAll(".cg-overview-row"));
+		assert.equal(rows.length, 5);
+		assert.equal(rows[0]!.getAttribute("data-slug"), "term-4");
+		assert.ok(rows[0]!.textContent?.includes("Looked up 7\u00d7"));
+
+		mountCtrl500.abort();
+		dispose500();
+	});
+});

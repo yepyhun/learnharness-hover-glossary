@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.worktrees/
+*.bak
+*.corrupt.*.json
+.DS_Store

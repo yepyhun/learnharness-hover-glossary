@@ -1,0 +1,12 @@
+{
+	"apiVersion": 1,
+	"id": "concept-glossary",
+	"name": "Concept Glossary",
+	"version": "1.0.0",
+	"minAppVersion": "0.8.0",
+	"description": "Language-agnostic hover glossary, automatic concept and process extraction from teaching sessions and side-chats, searchable overview, and lookup tracking.",
+	"author": "LearnHarness Community",
+	"main": "main.js",
+	"backend": "backend.cjs",
+	"styles": "styles.css"
+}

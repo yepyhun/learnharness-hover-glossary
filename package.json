@@ -1,0 +1,21 @@
+{
+	"name": "learnharness-concept-glossary",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"license": "MPL-2.0",
+	"description": "Language-agnostic hover glossary and concept extraction plugin for LearnHarness.",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"typecheck": "tsc --noEmit",
+		"test": "tsx --test tests/*.test.ts"
+	},
+	"dependencies": {},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"esbuild": "0.28.2",
+		"linkedom": "^0.18.12",
+		"tsx": "^4.19.0",
+		"typescript": "^5.8.0"
+	}
+}

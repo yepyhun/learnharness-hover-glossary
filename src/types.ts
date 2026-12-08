@@ -1,0 +1,261 @@
+/**
+ * Core domain types, bounds, and pure normalization helpers for concept-glossary.
+ * Zero external dependencies — shared safely by frontend and backend bundles.
+ */
+
+export const GLOSSARY_STORE_VERSION = 1 as const;
+
+export const MAX_TERM_LEN = 120;
+export const MAX_QUICK_SUMMARY_LEN = 220;
+export const MAX_DETAIL_MARKDOWN_LEN = 2000;
+export const MAX_COURSE_TAG_LEN = 80;
+export const MAX_COURSE_DETAILS = 20;
+export const MAX_ALIASES = 16;
+export const MAX_PROCESS_STEPS = 12;
+export const MAX_STEP_LEN = 240;
+export const MAX_SOURCES = 10;
+export const MAX_EXCERPT_LEN = 400;
+export const MAX_CHAT_TITLE_LEN = 160;
+export const MAX_SLUG_LEN = 96;
+
+export const LOOKUP_COOLDOWN_MS = 30 * 60 * 1000;
+export const MOST_LOOKED_UP_THRESHOLD = 3;
+
+export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+
+export type GlossaryKind = "concept" | "process";
+
+export interface GlossaryCourseDetail {
+	courseTag: string;
+	markdown: string;
+	updatedAt: string;
+}
+
+export interface GlossarySource {
+	chatId: string;
+	messageId?: string;
+	chatTitle?: string;
+	courseTag?: string;
+	excerpt?: string;
+	addedAt: string;
+}
+
+export interface GlossaryEntry {
+	slug: string;
+	term: string;
+	kind: GlossaryKind;
+	aliases: string[];
+	strictCase?: boolean;
+	quickSummary: string;
+	processSteps?: string[];
+	detailsByCourse: GlossaryCourseDetail[];
+	sources: GlossarySource[];
+	muted: boolean;
+	lookupCount: number;
+	lastLookedUpAt?: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface GlossaryWatermarks {
+	chatMessages: Record<string, number>;
+	sideChatMessages: Record<string, number>;
+	seededChats: Record<string, string>;
+}
+
+export interface GlossaryStoreData {
+	version: typeof GLOSSARY_STORE_VERSION;
+	entries: Record<string, GlossaryEntry>;
+	watermarks: GlossaryWatermarks;
+}
+
+export interface GlossaryIndexItem {
+	slug: string;
+	term: string;
+	kind: GlossaryKind;
+	aliases: string[];
+	strictCase?: boolean;
+	quickSummary: string;
+	courseTags: string[];
+	muted: boolean;
+	lookupCount: number;
+	lastLookedUpAt?: string;
+	updatedAt: string;
+}
+
+export interface GlossaryIndexResponse {
+	revision: number;
+	entries: GlossaryIndexItem[];
+	loadError?: string;
+}
+
+export interface GlossaryUpsertInput {
+	slug?: string;
+	term: string;
+	kind?: GlossaryKind;
+	aliases?: string[];
+	strictCase?: boolean;
+	quickSummary: string;
+	processSteps?: string[];
+	/** Alias for processSteps accepted from tools/extractors. */
+	steps?: string[];
+	/** Single course detail markdown to append/update under courseTag. */
+	detail?: string;
+	courseTag?: string;
+	detailsByCourse?: Array<{
+		courseTag: string;
+		markdown: string;
+		updatedAt?: string;
+	}>;
+	source?: Omit<GlossarySource, "addedAt"> & { addedAt?: string };
+	sources?: GlossarySource[];
+	muted?: boolean;
+	/** Preserve existing quickSummary when merging background auto-extracted data. */
+	preserveExistingSummary?: boolean;
+	/** Replace aliases/processSteps/detailsByCourse instead of merging (manual Edit form). */
+	replaceCollections?: boolean;
+}
+
+export interface GlossaryRecordLookupResult {
+	recorded: boolean;
+	lookupCount?: number;
+	lastLookedUpAt?: string;
+	reason?: "cooldown" | "not_found";
+}
+
+export interface GlossaryUpdatedEvent {
+	revision: number;
+	count: number;
+}
+
+export interface GlossaryCaptureSelectionInput {
+	text: string;
+	chatId?: string;
+	sourceMessageId?: string;
+	chatTitle?: string;
+	courseTag?: string;
+	excerpt?: string;
+}
+
+export function isForbiddenKey(key: string): boolean {
+	return FORBIDDEN_KEYS.has(key);
+}
+
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+
+/**
+ * Language-agnostic diacritic and case folding:
+ * NFD decomposition -> strip combining marks -> German sharp S -> lowercase.
+ * Fast-paths pure ASCII tokens directly to .toLowerCase() (mathematically identical).
+ */
+export function foldText(input: string): string {
+	if (!NON_ASCII_RE.test(input)) {
+		return input.toLowerCase();
+	}
+	return input
+		.normalize("NFD")
+		.replace(/\p{M}+/gu, "")
+		.replace(/\u00df/g, "ss")
+		.replace(/\u1e9e/g, "ss")
+		.toLowerCase();
+}
+
+/** Trim and clamp text cleanly at word boundary without exceeding maxLen. */
+export function clampText(input: string, maxLen: number): string {
+	const cleaned = input.replace(/\s+/g, " ").trim();
+	if (cleaned.length <= maxLen) return cleaned;
+	if (maxLen <= 1) return cleaned.slice(0, maxLen);
+	const slice = cleaned.slice(0, maxLen - 1);
+	const lastSpace = slice.lastIndexOf(" ");
+	const cut = lastSpace >= Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace) : slice;
+	return `${cut.trimEnd()}\u2026`;
+}
+
+/** Clamp multiline Markdown text while preserving line breaks. */
+export function clampMarkdown(input: string, maxLen: number): string {
+	const cleaned = input.replace(/\r\n/g, "\n").trim();
+	if (cleaned.length <= maxLen) return cleaned;
+	if (maxLen <= 1) return cleaned.slice(0, maxLen);
+	return `${cleaned.slice(0, maxLen - 1).trimEnd()}\u2026`;
+}
+
+/** Deterministic 8-hex-char FNV-1a hash (pure JS, browser + Node identical). */
+function shortStableHash(input: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+	for (let i = 0; i < input.length; i++) {
+		const c = input.charCodeAt(i);
+		h1 ^= c;
+		h1 = Math.imul(h1, 0x01000193);
+		h2 ^= c + i;
+		h2 = Math.imul(h2, 0x01000193);
+	}
+	const hex = ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")).slice(0, 8);
+	return hex;
+}
+
+/**
+ * Deterministic slug generator:
+ * - Diacritic variants fold to identical ASCII slugs (merge duplicates).
+ * - Non-ASCII scripts (Greek, CJK, Cyrillic) mint collision-free hash-suffixed slugs.
+ * - Never returns prototype-pollution keys (__proto__, constructor, prototype).
+ */
+export function slugifyTerm(rawTerm: string): string {
+	const trimmed = rawTerm.trim();
+	if (!trimmed) throw new Error("Cannot generate slug for empty term");
+	const folded = foldText(trimmed);
+	const asciiBase = folded
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, MAX_SLUG_LEN - 10);
+	const hasNonAscii = /[^\x00-\x7f]/.test(folded);
+	let slug: string;
+	if (hasNonAscii || !asciiBase) {
+		const hash = shortStableHash(folded);
+		slug = asciiBase ? `${asciiBase}-${hash}` : `term-${hash}`;
+	} else {
+		slug = asciiBase;
+	}
+	if (isForbiddenKey(slug)) {
+		slug = `term-${slug}-${shortStableHash(folded).slice(0, 4)}`;
+	}
+	return slug.slice(0, MAX_SLUG_LEN);
+}
+
+export function extractCourseTags(entry: Pick<GlossaryEntry, "detailsByCourse" | "sources">): string[] {
+	const seen = new Set<string>();
+	const tags: string[] = [];
+	for (const d of entry.detailsByCourse) {
+		if (d.courseTag && !seen.has(d.courseTag)) {
+			seen.add(d.courseTag);
+			tags.push(d.courseTag);
+		}
+	}
+	for (const s of entry.sources) {
+		if (s.courseTag && !seen.has(s.courseTag)) {
+			seen.add(s.courseTag);
+			tags.push(s.courseTag);
+		}
+	}
+	return tags;
+}
+
+export function toIndexItem(entry: GlossaryEntry): GlossaryIndexItem {
+	return {
+		slug: entry.slug,
+		term: entry.term,
+		kind: entry.kind,
+		aliases: [...entry.aliases],
+		...(entry.strictCase !== undefined ? { strictCase: entry.strictCase } : {}),
+		quickSummary: entry.quickSummary,
+		courseTags: extractCourseTags(entry),
+		muted: entry.muted,
+		lookupCount: entry.lookupCount,
+		...(entry.lastLookedUpAt !== undefined ? { lastLookedUpAt: entry.lastLookedUpAt } : {}),
+		updatedAt: entry.updatedAt,
+	};
+}
