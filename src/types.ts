@@ -5,6 +5,9 @@
 
 export const GLOSSARY_STORE_VERSION = 1 as const;
 
+/** Host-validated notification topic (matches LearnHarness `/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/`). */
+export const GLOSSARY_UPDATED_TOPIC = "glossary.updated";
+
 export const MAX_TERM_LEN = 120;
 export const MAX_QUICK_SUMMARY_LEN = 120;
 export const MAX_DETAIL_MARKDOWN_LEN = 2000;

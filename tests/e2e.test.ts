@@ -14,6 +14,8 @@ import type {
 	PluginFrontendContext,
 	PluginInlineDecorator,
 	PluginNotification,
+	PluginSelectionAction,
+	PluginSurfaceProps,
 	PluginTools,
 	PluginView,
 	ServerEvent,
@@ -21,6 +23,15 @@ import type {
 import { activate as activateBackend } from "../src/backend.ts";
 import { activate as activateFrontend } from "../src/main.ts";
 import { LOOKUP_COOLDOWN_MS, MAX_QUICK_SUMMARY_LEN, type GlossaryEntry } from "../src/types.ts";
+
+/** Exact LearnHarness host notification topic regex (`src/server/plugin-host.ts:109, 401`). */
+const HOST_NOTIFICATION_TOPIC_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+function assertValidHostNotificationTopic(topic: string): void {
+	if (!HOST_NOTIFICATION_TOPIC_RE.test(topic)) {
+		throw new Error("Invalid plugin notification topic");
+	}
+}
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-e2e-test-"));
@@ -215,6 +226,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 						return () => serverEventListeners.delete(listener);
 					},
 					emit: (topic, data) => {
+						assertValidHostNotificationTopic(topic);
 						emittedTopics.push(topic);
 						for (const l of pluginNotifListeners) {
 							l({ pluginId: "concept-glossary", topic, data });
@@ -335,7 +347,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 			await new Promise((r) => setTimeout(r, 20));
 			assert.equal(dec.match("SNARE drives fusion.", { scope: "teaching:settled" }).length, 1);
 
-			// 6. Silent recordLookup + cooldown: emits 0 glossary:updated & 0 refreshInlineDecorators
+			// 6. Silent recordLookup + cooldown: emits 0 glossary.updated & 0 refreshInlineDecorators
 			const topicsBeforeLookup = emittedTopics.length;
 			const refreshBeforeLookup = refreshInlineCount;
 
@@ -345,7 +357,7 @@ test("Full E2E: real backend + disk + event bus + RPC + frontend decorator + sil
 			const lk1 = await frontendCtx.call<{ recorded: boolean; lookupCount: number }>("glossary.recordLookup", { slug: "copi" });
 			assert.equal(lk1.recorded, true);
 			assert.equal(lk1.lookupCount, 1);
-			assert.equal(emittedTopics.length, topicsBeforeLookup, "recordLookup must emit 0 glossary:updated events");
+			assert.equal(emittedTopics.length, topicsBeforeLookup, "recordLookup must emit 0 glossary.updated events");
 			assert.equal(refreshInlineCount, refreshBeforeLookup, "recordLookup must trigger 0 refreshInlineDecorators");
 
 			const lk2 = await frontendCtx.call<{ recorded: boolean; reason: string }>("glossary.recordLookup", { slug: "copi" });
@@ -678,6 +690,7 @@ test("E2E Canary: Stage-1 atomic gate + clean lead -> LLM seed upgrade -> user p
 						return () => serverEventListeners.delete(listener);
 					},
 					emit: (topic, data) => {
+						assertValidHostNotificationTopic(topic);
 						for (const l of pluginNotifListeners) {
 							l({ pluginId: "concept-glossary", topic, data });
 						}
@@ -860,6 +873,396 @@ test("E2E Canary: Stage-1 atomic gate + clean lead -> LLM seed upgrade -> user p
 
 			disposeFrontend();
 			disposeBackend2();
+		});
+	});
+});
+
+test("ESCAPED-to-trap: host topic validation rejects colon topics, + Glossary capture & Stage-3 auto-refresh succeed across all emit paths", async () => {
+	// 1. Host regex strictly rejects colon-delimited topics and allows dot-delimited topics
+	assert.throws(
+		() => assertValidHostNotificationTopic("glossary:updated"),
+		/Invalid plugin notification topic/,
+		"LearnHarness host rejects colon topics",
+	);
+	assert.doesNotThrow(() => assertValidHostNotificationTopic("glossary.updated"));
+
+	await withTempDir(async (dataDir) => {
+		await withDom(async () => {
+			let clock = Date.parse("2026-10-01T10:00:00.000Z");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const serverEventListeners = new Set<(e: ServerEvent) => void>();
+			const pluginNotifListeners = new Set<(e: PluginNotification) => void>();
+			const registeredTools: PluginTools[] = [];
+			const emittedTopics: string[] = [];
+
+			const session: ChatRecord = {
+				id: "chat-topic-e2e",
+				title: "Endocytosis",
+				createdAt: "2026-10-01T09:50:00.000Z",
+				updatedAt: "2026-10-01T10:00:00.000Z",
+				tree: {
+					version: 1,
+					nodes: [{ id: "n1", title: "Vesicle Scission", summary: "Dynamin-driven vesicle fission" }],
+					edges: [],
+				},
+				messages: [
+					{ id: "m0", role: "user", content: "How does Dynamin sever endocytic vesicles?" },
+					{
+						id: "m1",
+						role: "assistant",
+						content: [{ type: "text", text: "Dynamin forms a helical collar and hydrolyzes GTP to pinch off vesicles." }],
+					},
+				],
+				sideChats: [],
+			};
+
+			const catalog: ModelCatalogResponse = {
+				models: [
+					{
+						id: "mini-reason",
+						name: "Mini Reason",
+						provider: "openai",
+						reasoning: true,
+						input: ["text"],
+						supportedLevels: ["off", "low", "medium", "high"],
+						cost: null,
+						contextWindow: 128000,
+						maxTokens: 4096,
+					},
+				],
+				defaults: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" },
+				slots: { cheap: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" } },
+				providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
+			};
+
+			let bgCall = 0;
+			const backendCtrl = new AbortController();
+			const backendCtx: PluginBackendContext = {
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.0.0",
+					minAppVersion: "0.8.0",
+				},
+				directory: path.resolve("dist"),
+				dataDirectory: dataDir,
+				signal: backendCtrl.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [
+						{ id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt },
+					],
+					getSession: (id) => (id === session.id ? session : null),
+					graph: () => ({
+						nodes: [
+							{
+								id: "gn-topic-1",
+								name: "Lysosome",
+								statement: "Acidic organelle digesting cellular cargo.",
+								aliases: [],
+								createdAt: "2026-10-01T09:00:00.000Z",
+								provenance: [{ chatId: session.id, messageId: "m0" }],
+							},
+						],
+					}),
+				},
+				inference: {
+					catalog: async () => catalog,
+					complete: async (req): Promise<AssistantMessage> => {
+						if (req.purpose === "user") {
+							return {
+								role: "assistant",
+								stopReason: "stop",
+								content: [
+									{
+										type: "text",
+										text: JSON.stringify({
+											entries: [
+												{
+													term: "Rab5",
+													kind: "concept",
+													quickSummary: "Small GTPase directing early endosome tethering and fusion.",
+												},
+											],
+										}),
+									},
+								],
+							};
+						}
+						bgCall++;
+						if (bgCall === 1) {
+							// Stage 2 pre-seed
+							return {
+								role: "assistant",
+								stopReason: "stop",
+								content: [
+									{
+										type: "text",
+										text: JSON.stringify({
+											entries: [
+												{
+													term: "Endosome",
+													kind: "concept",
+													quickSummary: "Sorting compartment receiving internalized membrane cargo.",
+												},
+											],
+										}),
+									},
+								],
+							};
+						}
+						// Stage 3 delta extraction
+						return {
+							role: "assistant",
+							stopReason: "stop",
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({
+										entries: [
+											{
+												term: "Dynamin",
+												kind: "concept",
+												quickSummary: "GTPase spiral that constricts and severs clathrin-coated vesicle necks.",
+											},
+										],
+									}),
+								},
+							],
+						};
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: (contrib) => {
+					registeredTools.push(contrib);
+					return () => undefined;
+				},
+				handle: (name, handler) => {
+					rpcHandlers.set(name, handler);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: (listener) => {
+						serverEventListeners.add(listener);
+						return () => serverEventListeners.delete(listener);
+					},
+					emit: (topic, data) => {
+						assertValidHostNotificationTopic(topic);
+						emittedTopics.push(topic);
+						for (const l of pluginNotifListeners) {
+							l({ pluginId: "concept-glossary", topic, data });
+						}
+					},
+				},
+			};
+
+			// Path 1: seedFromGraph emits valid "glossary.updated"
+			const disposeBackend = await activateBackend(backendCtx, {
+				debounceMs: 15,
+				now: () => clock,
+			});
+			assert.deepEqual(emittedTopics, ["glossary.updated"], "seedFromGraph must emit glossary.updated");
+
+			const frontendCtrl = new AbortController();
+			const decorators: PluginInlineDecorator[] = [];
+			const selectionActions: PluginSelectionAction[] = [];
+			const surfaceOpens: PluginSurfaceProps[] = [];
+			let surfaceContainer: HTMLElement | null = null;
+			let refreshInlineCount = 0;
+
+			const frontendCtx: PluginFrontendContext = {
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.0.0",
+					minAppVersion: "0.8.0",
+				},
+				signal: frontendCtrl.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerInlineDecorator: (d) => {
+					decorators.push(d);
+					return () => undefined;
+				},
+				refreshInlineDecorators: () => {
+					refreshInlineCount++;
+				},
+				registerSelectionAction: (action) => {
+					selectionActions.push(action);
+					return () => undefined;
+				},
+				ui: {
+					mountMarkdown: (c, p) => {
+						c.textContent = p.text;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					openSurface: (props) => {
+						surfaceOpens.push(props);
+						const div = document.createElement("div");
+						document.body.appendChild(div);
+						surfaceContainer = div;
+						const mountCtrl = new AbortController();
+						let cleanupFn: (() => void) | undefined;
+						if (typeof props.content === "function") {
+							const ret = props.content(div, mountCtrl.signal);
+							if (typeof ret === "function") cleanupFn = ret;
+						} else {
+							div.appendChild(props.content);
+						}
+						return {
+							update: () => undefined,
+							dispose: () => {
+								mountCtrl.abort();
+								cleanupFn?.();
+								div.remove();
+								if (surfaceContainer === div) surfaceContainer = null;
+							},
+						};
+					},
+				},
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					const handler = rpcHandlers.get(op);
+					if (!handler) throw new Error(`Missing RPC handler: ${op}`);
+					return (await handler(input)) as T;
+				},
+				onNotification: (listener) => {
+					pluginNotifListeners.add(listener);
+					return () => pluginNotifListeners.delete(listener);
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${session.id}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+					openSideChat: () => true,
+				},
+			};
+
+			const disposeFrontend = await activateFrontend(frontendCtx, { now: () => clock });
+			const dec = decorators[0]!;
+			const addAction = selectionActions.find((a) => a.id === "add-to-glossary")!;
+			assert.ok(addAction, "+ Glossary selection action must be registered");
+
+			// Path 2: Clicking "+ Glossary" (glossary.captureSelection) -> valid emit, resolves cleanly,
+			// refreshes index + inline decorators, opens Detail Surface, records lookupCount === 1, decorates immediately!
+			assert.equal(dec.match("Rab5 drives early endosome fusion.", { scope: "teaching:settled" }).length, 0);
+			const emittedBeforeCapture = emittedTopics.length;
+			const refreshBeforeCapture = refreshInlineCount;
+			const surfacesBeforeCapture = surfaceOpens.length;
+
+			const handled = await addAction.run({
+				text: "Rab5",
+				sessionId: session.id,
+				sourceMessageId: "m1",
+				sessionKind: "teaching",
+				selector: { text: "Rab5", start: 0, end: 4, prefix: "", suffix: "" },
+			});
+			assert.equal(handled, true, "+ Glossary selection action must resolve true without host topic error");
+			await new Promise((r) => setTimeout(r, 30));
+
+			assert.equal(emittedTopics.length, emittedBeforeCapture + 1, "captureSelection must emit 1 notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeCapture, "captureSelection must trigger refreshInlineDecorators()");
+			assert.equal(surfaceOpens.length, surfacesBeforeCapture + 1, "captureSelection must open Detail Surface");
+			assert.equal(
+				(surfaceContainer as HTMLElement | null)?.querySelector(".cg-surface-title")?.textContent,
+				"Rab5",
+				"Detail Surface must render captured term",
+			);
+			const rab5Entry = (await frontendCtx.call<{ entry: GlossaryEntry | null }>("glossary.get", { slug: "rab5" })).entry;
+			assert.ok(rab5Entry);
+			assert.equal(rab5Entry.lookupCount, 1, "Opening Detail Surface after captureSelection must record lookupCount === 1");
+			assert.equal(
+				dec.match("Rab5 drives early endosome fusion.", { scope: "teaching:settled" }).length,
+				1,
+				"Newly captured term must decorate immediately in current chat",
+			);
+
+			// Path 3: Stage-3 background extraction (drainQueue) -> emits valid "glossary.updated"
+			// -> triggers frontend onNotification -> refreshes matcher & calls refreshInlineDecorators() automatically!
+			assert.equal(dec.match("Dynamin severs coated pits.", { scope: "teaching:settled" }).length, 0);
+			const emittedBeforeStage3 = emittedTopics.length;
+			const refreshBeforeStage3 = refreshInlineCount;
+
+			for (const l of serverEventListeners) l({ type: "turn-settled", chatId: session.id });
+			await new Promise((r) => setTimeout(r, 80));
+
+			assert.ok(emittedTopics.length > emittedBeforeStage3, "Stage-3 drainQueue must emit notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeStage3, "Stage-3 notification must auto-trigger refreshInlineDecorators()");
+			assert.equal(
+				dec.match("Dynamin severs coated pits.", { scope: "teaching:settled" }).length,
+				1,
+				"Stage-3 extracted term must auto-decorate via onNotification",
+			);
+
+			// Path 4: glossary.upsert RPC
+			const emittedBeforeUpsert = emittedTopics.length;
+			const refreshBeforeUpsert = refreshInlineCount;
+			await frontendCtx.call("glossary.upsert", {
+				term: "KDEL",
+				kind: "concept",
+				quickSummary: "C-terminal ER retention peptide signal.",
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(emittedTopics.length, emittedBeforeUpsert + 1, "glossary.upsert must emit 1 notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeUpsert);
+			assert.equal(dec.match("KDEL retains ER proteins.", { scope: "teaching:settled" }).length, 1);
+
+			// Path 5: glossary.mute RPC
+			const emittedBeforeMute = emittedTopics.length;
+			const refreshBeforeMute = refreshInlineCount;
+			await frontendCtx.call("glossary.mute", { slug: "kdel", muted: true });
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(emittedTopics.length, emittedBeforeMute + 1, "glossary.mute must emit 1 notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeMute);
+			assert.equal(dec.match("KDEL retains ER proteins.", { scope: "teaching:settled" }).length, 0);
+
+			// Path 6: glossary.delete RPC
+			const emittedBeforeDelete = emittedTopics.length;
+			const refreshBeforeDelete = refreshInlineCount;
+			await frontendCtx.call("glossary.delete", { slug: "kdel" });
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(emittedTopics.length, emittedBeforeDelete + 1, "glossary.delete must emit 1 notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeDelete);
+
+			// Path 7: glossary_upsert agent tool
+			const emittedBeforeTool = emittedTopics.length;
+			const refreshBeforeTool = refreshInlineCount;
+			const turnTools = registeredTools[0]!.create({ chatId: session.id, agent: "teacher" });
+			const upsertTool = turnTools.find((t) => t.name === "glossary_upsert")!;
+			await upsertTool.execute("tc-topic-1", {
+				term: "Arf1",
+				kind: "concept",
+				quickSummary: "Small GTPase recruiting COPI coat complexes to Golgi membranes.",
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(emittedTopics.length, emittedBeforeTool + 1, "glossary_upsert tool must emit 1 notification");
+			assert.equal(emittedTopics.at(-1), "glossary.updated");
+			assert.ok(refreshInlineCount > refreshBeforeTool);
+			assert.equal(dec.match("Arf1 recruits coats.", { scope: "teaching:settled" }).length, 1);
+
+			// Every single emitted topic across all 7 paths must satisfy host regex and equal "glossary.updated"
+			assert.ok(emittedTopics.length >= 7, `Expected >= 7 emissions across all paths, got ${emittedTopics.length}`);
+			for (const topic of emittedTopics) {
+				assert.equal(topic, "glossary.updated");
+				assert.equal(HOST_NOTIFICATION_TOPIC_RE.test(topic), true);
+			}
+
+			disposeFrontend();
+			disposeBackend();
 		});
 	});
 });

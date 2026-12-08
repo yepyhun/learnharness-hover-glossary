@@ -744,7 +744,7 @@ export class GlossaryStore {
 	 * Silent lookup tracking (W-R2-1):
 	 * - Enforces >= 30-min per-slug cooldown (in-memory + persisted lastLookedUpAt).
 	 * - No-ops cleanly if slug is missing/deleted.
-	 * - Does NOT bump structural revision and caller MUST NOT emit glossary:updated!
+	 * - Does NOT bump structural revision and caller MUST NOT emit glossary.updated!
 	 */
 	recordLookup(slug: string): Promise<GlossaryRecordLookupResult> {
 		return this.enqueueWrite(() => {

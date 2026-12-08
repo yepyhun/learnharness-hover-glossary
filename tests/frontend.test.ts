@@ -21,6 +21,15 @@ import {
 } from "../src/tooltip.ts";
 import { MAX_QUICK_SUMMARY_LEN, type GlossaryEntry, type GlossaryIndexItem } from "../src/types.ts";
 
+/** Exact LearnHarness host notification topic regex (`src/server/plugin-host.ts:109, 401`). */
+const HOST_NOTIFICATION_TOPIC_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+function assertValidHostNotificationTopic(topic: string): void {
+	if (!HOST_NOTIFICATION_TOPIC_RE.test(topic)) {
+		throw new Error("Invalid plugin notification topic");
+	}
+}
+
 async function withDom(fn: (dom: ReturnType<typeof parseHTML>) => void | Promise<void>): Promise<void> {
 	const dom = parseHTML("<!doctype html><html><body></body></html>");
 	const g = globalThis as Record<string, unknown>;
@@ -63,6 +72,7 @@ interface MockHostHarness {
 	rpcCalls: Array<{ op: string; input: unknown }>;
 	surfaceContainer: HTMLElement | null;
 	setPathname(p: string): void;
+	addEntry(entry: GlossaryEntry): void;
 	emitNotification(topic: string, data?: unknown): void;
 }
 
@@ -100,7 +110,11 @@ function createMockFrontendHost(options: {
 		setPathname(p: string) {
 			pathname = p;
 		},
+		addEntry(entry: GlossaryEntry) {
+			entryMap.set(entry.slug, structuredClone(entry));
+		},
 		emitNotification(topic: string, data?: unknown) {
+			assertValidHostNotificationTopic(topic);
 			for (const l of notifListeners) {
 				l({ pluginId: "concept-glossary", topic, data });
 			}
@@ -795,6 +809,45 @@ test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback,
 		disposeNarrow();
 
 		mountCtrl.abort();
+		dispose();
+	});
+});
+
+test("onNotification enforces host topic regex and refreshes inline decorators on glossary.updated", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const dispose = await activateFrontend(host.ctx);
+		const dec = host.decorators[0]!;
+
+		// Host emitter rejects legacy colon topic
+		assert.throws(
+			() => host.emitNotification("glossary:updated", { revision: 2, count: 2 }),
+			/Invalid plugin notification topic/,
+		);
+
+		// Add a backend entry and emit valid dot-delimited topic -> frontend refreshes index & decorators
+		host.addEntry({
+			...SAMPLE_COPI,
+			slug: "dynamin",
+			term: "Dynamin",
+			quickSummary: "GTPase severing endocytic vesicle necks.",
+		});
+		assert.equal(dec.match("Dynamin severs vesicles.", { scope: "teaching:settled" }).length, 0);
+		const refreshBefore = host.refreshInlineCount;
+
+		host.emitNotification("glossary.updated", { revision: 2, count: 2 });
+		await new Promise((r) => setTimeout(r, 20));
+
+		assert.ok(
+			host.refreshInlineCount > refreshBefore,
+			"glossary.updated notification must trigger refreshInlineDecorators()",
+		);
+		assert.equal(
+			dec.match("Dynamin severs vesicles.", { scope: "teaching:settled" }).length,
+			1,
+			"glossary.updated notification must refresh inline matcher with new terms",
+		);
+
 		dispose();
 	});
 });

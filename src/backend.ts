@@ -10,6 +10,7 @@ import {
 	createGlossaryTools,
 } from "./tools.ts";
 import {
+	GLOSSARY_UPDATED_TOPIC,
 	isForbiddenKey,
 	type GlossaryCaptureSelectionInput,
 	type GlossaryIndexResponse,
@@ -54,7 +55,7 @@ export async function activate(
 			revision: store.revision,
 			count: store.count,
 		};
-		ctx.events.emit("glossary:updated", payload);
+		ctx.events.emit(GLOSSARY_UPDATED_TOPIC, payload);
 	};
 
 	// Stage 1: zero-LLM idempotent seed from graph nodes
@@ -140,7 +141,7 @@ export async function activate(
 		}),
 	);
 
-	// Silent lookup tracking (W-R2-1): NEVER emits glossary:updated!
+	// Silent lookup tracking (W-R2-1): NEVER emits glossary.updated!
 	unregisters.push(
 		ctx.handle("glossary.recordLookup", async (input) => {
 			if (!input || typeof input !== "object" || Array.isArray(input)) {

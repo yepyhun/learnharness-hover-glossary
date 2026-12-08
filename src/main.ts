@@ -18,6 +18,7 @@ import { GlossaryMatcher, createGlossaryMatcher } from "./matcher.ts";
 import { mountOverviewView } from "./overview-view.ts";
 import { GlossaryTooltipController } from "./tooltip.ts";
 import {
+	GLOSSARY_UPDATED_TOPIC,
 	LOOKUP_COOLDOWN_MS,
 	type GlossaryEntry,
 	type GlossaryIndexItem,
@@ -264,7 +265,7 @@ export async function activate(
 	// 4. Live backend notifications + reconnect resync
 	unregisters.push(
 		ctx.onNotification((event) => {
-			if (event.topic === "glossary:updated") {
+			if (event.topic === GLOSSARY_UPDATED_TOPIC) {
 				void refreshIndex();
 			}
 		}),
