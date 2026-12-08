@@ -13,17 +13,20 @@ import type {
 	PluginSurfaceProps,
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
-import { openDetailSurface } from "./detail-surface.ts";
+import { isChatRoute, openDetailSurface } from "./detail-surface.ts";
 import { GlossaryMatcher, createGlossaryMatcher } from "./matcher.ts";
 import { mountOverviewView } from "./overview-view.ts";
 import { GlossaryTooltipController } from "./tooltip.ts";
 import {
+	DEFAULT_GLOSSARY_LABELS,
 	GLOSSARY_UPDATED_TOPIC,
 	LOOKUP_COOLDOWN_MS,
+	mergeGlossaryLabels,
 	type GlossaryEntry,
 	type GlossaryIndexItem,
 	type GlossaryIndexResponse,
 	type GlossaryRecordLookupResult,
+	type GlossaryUiLabels,
 } from "./types.ts";
 
 /** Strictly safe static SVG icon (passes host SVG hardening). */
@@ -59,6 +62,7 @@ export async function activate(
 
 	let entriesList: GlossaryIndexItem[] = [];
 	const entriesBySlug = new Map<string, GlossaryIndexItem>();
+	let currentLabels: GlossaryUiLabels = { ...DEFAULT_GLOSSARY_LABELS };
 	let loadError: string | undefined;
 	let matcher: GlossaryMatcher = createGlossaryMatcher([]);
 	const viewListeners = new Set<() => void>();
@@ -78,6 +82,7 @@ export async function activate(
 
 	const applyIndex = (res: GlossaryIndexResponse) => {
 		entriesList = Array.isArray(res.entries) ? res.entries : [];
+		currentLabels = mergeGlossaryLabels(res.labels);
 		loadError = res.loadError;
 		entriesBySlug.clear();
 		for (const item of entriesList) {
@@ -136,6 +141,7 @@ export async function activate(
 		activeSurface = openDetailSurface(ctx, {
 			slug,
 			trigger,
+			labels: currentLabels,
 			recordLookup: recordLookupSilent,
 			onMutated: () => {
 				void refreshIndex();
@@ -145,6 +151,7 @@ export async function activate(
 
 	const tooltip = new GlossaryTooltipController({
 		getEntry: (slug) => entriesBySlug.get(slug),
+		getLabels: () => currentLabels,
 		onMute: async (slug) => {
 			try {
 				await ctx.call("glossary.mute", { slug, muted: true });
@@ -153,8 +160,25 @@ export async function activate(
 				// Avoid unhandled rejection on failed mute click
 			}
 		},
-		onOpenDetails: (slug, trigger) => {
-			openEntrySurface(slug, trigger);
+		canAskInSideChat: () => isChatRoute(ctx.app.pathname()),
+		onAskInSideChat: (slug, trigger) => {
+			if (!isChatRoute(ctx.app.pathname())) return;
+			const entry = entriesBySlug.get(slug);
+			const holder =
+				trigger.element && typeof trigger.element.closest === "function"
+					? trigger.element.closest("[data-source-message-id]")
+					: null;
+			const liveAttr = holder?.getAttribute?.("data-source-message-id")?.trim();
+			const sourceMessageId =
+				liveAttr || (trigger.sourceMessageId && trigger.sourceMessageId.trim()) || undefined;
+			const termLabel = entry?.term || trigger.matchedText?.trim() || slug;
+			const quote = trigger.matchedText?.trim() || termLabel;
+			recordLookupSilent(slug);
+			ctx.app.openSideChat({
+				...(sourceMessageId ? { sourceMessageId } : {}),
+				quote,
+				anchor: null,
+			});
 		},
 		onSustainedHover: (slug) => {
 			recordLookupSilent(slug);
@@ -229,6 +253,7 @@ export async function activate(
 					{
 						ctx,
 						getSnapshot: () => ({ entries: entriesList, loadError }),
+						getLabels: () => currentLabels,
 						subscribe: (listener) => {
 							viewListeners.add(listener);
 							return () => viewListeners.delete(listener);

@@ -150,7 +150,7 @@ test("tools reject invalid inputs, prototype keys, unknown slugs, and aborted si
 	});
 });
 
-test("B-1 & B-2: glossary_upsert schema uses <= 120, offloads overflow quickSummary to detail, tags llm, protects user", async () => {
+test("B-1 & B-2: glossary_upsert schema uses <= 140, expects detail, offloads overflow quickSummary to detail, tags llm, protects user", async () => {
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
 		store.load();
@@ -160,14 +160,18 @@ test("B-1 & B-2: glossary_upsert schema uses <= 120, offloads overflow quickSumm
 		);
 		const upsert = tools.find((t) => t.name === "glossary_upsert")!;
 
-		// Schema reflects <= 120 and never mentions 220
+		// Schema reflects <= 140, keeps essential domain terms, expects non-optional detail, and never mentions 220
 		const props = upsert.parameters.properties as Record<string, { description?: string }>;
 		assert.ok(props.quickSummary?.description?.includes(`${MAX_QUICK_SUMMARY_LEN}`));
 		assert.equal(props.quickSummary?.description?.includes("220"), false);
+		assert.match(props.quickSummary?.description ?? "", /essential domain terms/i);
+		assert.equal(/\boptional\b/i.test(props.detail?.description ?? ""), false, "detail description must not mark detail as optional");
+		assert.match(props.detail?.description ?? "", /always provide/i);
+		assert.match(props.detail?.description ?? "", /expand on quickSummary/i);
 
-		// Overflow quickSummary > 120 with absent or blank detail offloads full text to detail
+		// Overflow quickSummary > 140 with absent or blank detail offloads full text to detail
 		const longSummary =
-			"Detailed tool summary exceeding one hundred twenty characters so the full explanation is preserved inside course notes while quickSummary clamps cleanly.";
+			"Detailed tool summary exceeding one hundred forty characters so the full explanation is preserved inside detailed notes while quickSummary clamps cleanly.";
 		assert.ok(longSummary.length > MAX_QUICK_SUMMARY_LEN);
 
 		await upsert.execute("ov-1", {
@@ -234,7 +238,7 @@ test("B-1 & B-2: glossary_upsert schema uses <= 120, offloads overflow quickSumm
 	});
 });
 
-test("Boundaries (119/120/121 + whitespace collapse) in glossary_upsert overflow offload", async () => {
+test("Boundaries (139/140/141 + whitespace collapse) in glossary_upsert overflow offload", async () => {
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
 		store.load();
@@ -244,33 +248,33 @@ test("Boundaries (119/120/121 + whitespace collapse) in glossary_upsert overflow
 		);
 		const upsert = tools.find((t) => t.name === "glossary_upsert")!;
 
-		const s119 = "a".repeat(119);
-		const s120 = "b".repeat(120);
-		const s121 = "c".repeat(121);
-		const ws120Raw = `${"d".repeat(118)}   x`; // raw 122, normalized 120 -> NO offload
-		const ws121Raw = `${"e".repeat(119)}   x`; // raw 123, normalized 121 -> OFFLOAD normalized 121
+		const s139 = "a".repeat(139);
+		const s140 = "b".repeat(140);
+		const s141 = "c".repeat(141);
+		const ws140Raw = `${"d".repeat(138)}   x`; // raw 142, normalized 140 -> NO offload
+		const ws141Raw = `${"e".repeat(139)}   x`; // raw 143, normalized 141 -> OFFLOAD normalized 141
 
-		await upsert.execute("b-119", { term: "Bound119", quickSummary: s119 });
-		await upsert.execute("b-120", { term: "Bound120", quickSummary: s120 });
-		await upsert.execute("b-121", { term: "Bound121", quickSummary: s121 });
-		await upsert.execute("b-ws120", { term: "BoundWs120", quickSummary: ws120Raw });
-		await upsert.execute("b-ws121", { term: "BoundWs121", quickSummary: ws121Raw });
+		await upsert.execute("b-139", { term: "Bound139", quickSummary: s139 });
+		await upsert.execute("b-140", { term: "Bound140", quickSummary: s140 });
+		await upsert.execute("b-141", { term: "Bound141", quickSummary: s141 });
+		await upsert.execute("b-ws140", { term: "BoundWs140", quickSummary: ws140Raw });
+		await upsert.execute("b-ws141", { term: "BoundWs141", quickSummary: ws141Raw });
 
-		assert.equal(store.get("bound119")!.quickSummary, s119);
-		assert.equal(store.get("bound119")!.detailsByCourse.length, 0);
+		assert.equal(store.get("bound139")!.quickSummary, s139);
+		assert.equal(store.get("bound139")!.detailsByCourse.length, 0);
 
-		assert.equal(store.get("bound120")!.quickSummary, s120);
-		assert.equal(store.get("bound120")!.detailsByCourse.length, 0);
+		assert.equal(store.get("bound140")!.quickSummary, s140);
+		assert.equal(store.get("bound140")!.detailsByCourse.length, 0);
 
-		assert.ok(store.get("bound121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("bound121")!.detailsByCourse.length, 1);
-		assert.equal(store.get("bound121")!.detailsByCourse[0]!.markdown, s121);
+		assert.ok(store.get("bound141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("bound141")!.detailsByCourse.length, 1);
+		assert.equal(store.get("bound141")!.detailsByCourse[0]!.markdown, s141);
 
-		assert.equal(store.get("boundws120")!.quickSummary, `${"d".repeat(118)} x`);
-		assert.equal(store.get("boundws120")!.detailsByCourse.length, 0);
+		assert.equal(store.get("boundws140")!.quickSummary, `${"d".repeat(138)} x`);
+		assert.equal(store.get("boundws140")!.detailsByCourse.length, 0);
 
-		assert.ok(store.get("boundws121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("boundws121")!.detailsByCourse.length, 1);
-		assert.equal(store.get("boundws121")!.detailsByCourse[0]!.markdown, `${"e".repeat(119)} x`);
+		assert.ok(store.get("boundws141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("boundws141")!.detailsByCourse.length, 1);
+		assert.equal(store.get("boundws141")!.detailsByCourse[0]!.markdown, `${"e".repeat(139)} x`);
 	});
 });

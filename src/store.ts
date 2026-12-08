@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	DEFAULT_GLOSSARY_LABELS,
 	GLOSSARY_STORE_VERSION,
 	LOOKUP_COOLDOWN_MS,
 	MAX_ALIASES,
@@ -22,6 +23,7 @@ import {
 	MAX_COURSE_TAG_LEN,
 	MAX_DETAIL_MARKDOWN_LEN,
 	MAX_EXCERPT_LEN,
+	MAX_LOCALE_LABEL_LEN,
 	MAX_PROCESS_STEPS,
 	MAX_QUICK_SUMMARY_LEN,
 	MAX_SLUG_LEN,
@@ -42,12 +44,14 @@ import {
 	type GlossarySource,
 	type GlossaryStoreData,
 	type GlossarySummaryOrigin,
+	type GlossaryUiLabels,
 	type GlossaryUpsertInput,
 	type GlossaryWatermarks,
 } from "./types.ts";
 
 const STORE_FILENAME = "glossary.json";
 const BACKUP_FILENAME = "glossary.json.bak";
+const LOCALE_FILENAME = "locale.json";
 const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const RENAME_MAX_ATTEMPTS = 3;
 const MAX_JSON_DEPTH = 24;
@@ -154,6 +158,38 @@ function hasForbiddenKeyDeep(value: unknown, depth = 0): boolean {
 		if (hasForbiddenKeyDeep((value as Record<string, unknown>)[key], depth + 1)) return true;
 	}
 	return false;
+}
+
+/**
+ * Safely loads optional UI string overrides from `<dataDir>/locale.json`.
+ * Fail-closed on symlinks, malformed JSON, prototype keys, or unknown keys.
+ */
+export function loadLocaleOverrides(dataDir: string): Partial<GlossaryUiLabels> | undefined {
+	const localePath = path.join(dataDir, LOCALE_FILENAME);
+	try {
+		const dirStat = assertNotSymlinkSync(dataDir, true);
+		if (!dirStat) return undefined;
+		const fileStat = assertNotSymlinkSync(localePath, false);
+		if (!fileStat) return undefined;
+		const rawText = fs.readFileSync(localePath, "utf8");
+		const parsed: unknown = JSON.parse(rawText);
+		if (!isPlainRecord(parsed) || hasForbiddenKeyDeep(parsed)) return undefined;
+		const out: Partial<GlossaryUiLabels> = {};
+		let count = 0;
+		for (const key of Object.keys(DEFAULT_GLOSSARY_LABELS) as Array<keyof GlossaryUiLabels>) {
+			if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue;
+			const val = parsed[key];
+			if (typeof val !== "string") continue;
+			const clean = clampText(val, MAX_LOCALE_LABEL_LEN);
+			if (clean) {
+				out[key] = clean;
+				count++;
+			}
+		}
+		return count > 0 ? out : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function normalizeAliases(raw: unknown, canonicalTerm: string): string[] {

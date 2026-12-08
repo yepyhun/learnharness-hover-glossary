@@ -4,7 +4,7 @@
  */
 import type { PluginBackendContext } from "learnharness-plugin-api";
 import { GlossaryExtractor, seedFromGraph } from "./extractor.ts";
-import { GlossaryStore } from "./store.ts";
+import { GlossaryStore, loadLocaleOverrides } from "./store.ts";
 import {
 	GLOSSARY_AGENT_KINDS,
 	createGlossaryTools,
@@ -81,11 +81,15 @@ export async function activate(
 
 	// Read-only index RPC
 	unregisters.push(
-		ctx.handle("glossary.index", (): GlossaryIndexResponse => ({
-			revision: store.revision,
-			entries: store.listIndex(),
-			...(store.loadError ? { loadError: store.loadError } : {}),
-		})),
+		ctx.handle("glossary.index", (): GlossaryIndexResponse => {
+			const labels = loadLocaleOverrides(ctx.dataDirectory);
+			return {
+				revision: store.revision,
+				entries: store.listIndex(),
+				...(labels ? { labels } : {}),
+				...(store.loadError ? { loadError: store.loadError } : {}),
+			};
+		}),
 	);
 
 	// Strictly read-only single entry fetch (NEVER mutates lookupCount)

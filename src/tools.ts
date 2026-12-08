@@ -39,7 +39,7 @@ const UPSERT_SCHEMA = {
 		},
 		quickSummary: {
 			type: "string",
-			description: `Instant plain-language hover cue ('oh yeah, that's what this is', <= ${MAX_QUICK_SUMMARY_LEN} chars). Put exact mechanisms, numbers, and nuances in detail or processSteps.`,
+			description: `Crisp hover essence stating what it is and its core role in clear language with essential domain terms (<= ${MAX_QUICK_SUMMARY_LEN} chars).`,
 		},
 		aliases: {
 			type: "array",
@@ -57,7 +57,7 @@ const UPSERT_SCHEMA = {
 		},
 		detail: {
 			type: "string",
-			description: `Optional richer Markdown note with exact definitions, mechanisms, quantitative details, and course nuances (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
+			description: `Always provide for every substantive entry: fuller Markdown explanation for the clicked full view with exact mechanisms, structural/quantitative facts, and key distinctions — expand on quickSummary rather than repeating it (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
 		},
 		courseTag: {
 			type: "string",

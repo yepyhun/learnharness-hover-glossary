@@ -3,9 +3,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { GlossaryStore } from "../src/store.ts";
+import { GlossaryStore, loadLocaleOverrides } from "../src/store.ts";
 import {
 	LOOKUP_COOLDOWN_MS,
+	MAX_LOCALE_LABEL_LEN,
 	MAX_QUICK_SUMMARY_LEN,
 	slugifyTerm,
 } from "../src/types.ts";
@@ -19,8 +20,8 @@ function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 		});
 }
 
-test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 120 clamp", async () => {
-	assert.equal(MAX_QUICK_SUMMARY_LEN, 120);
+test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 140 clamp", async () => {
+	assert.equal(MAX_QUICK_SUMMARY_LEN, 140);
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
 		store.load();
@@ -525,11 +526,11 @@ test("D-5 (B-1): summaryOrigin monotonic guard, seed upgrades, fail-closed valid
 	});
 });
 
-test("W-1: legacy persisted quickSummary > 120 preserves full text in detailsByCourse General on load", async () => {
+test("W-1: legacy persisted quickSummary > 140 preserves full text in detailsByCourse General on load", async () => {
 	await withTempDir(async (dir) => {
 		const longLegacyText =
-			"Legacy persisted summary exceeding the 120-character flash cap so upgrading learners never silently lose the tail of their older notes when loading the glossary store.";
-		assert.ok(longLegacyText.length > 120);
+			"Legacy persisted summary exceeding the 140-character hover cap so upgrading learners never silently lose the tail of their older notes when loading the glossary store.";
+		assert.ok(longLegacyText.length > 140);
 
 		const raw = JSON.stringify({
 			version: 1,
@@ -684,13 +685,13 @@ test("Property: full 24-cell monotonic summaryOrigin truth table (existing x inc
 	});
 });
 
-test("Boundaries (119/120/121 + whitespace collapse) and prototype-pollution strings in summaryOrigin/load", async () => {
+test("Boundaries (139/140/141 + whitespace collapse) and prototype-pollution strings in summaryOrigin/load", async () => {
 	await withTempDir(async (dir) => {
-		const s119 = "a".repeat(119);
-		const s120 = "b".repeat(120);
-		const s121 = "c".repeat(121);
-		const wsCollapsesTo120 = `${"d".repeat(118)}   x`; // raw 122, normalized 120
-		const wsCollapsesTo121 = `${"e".repeat(119)}   x`; // raw 123, normalized 121
+		const s139 = "a".repeat(139);
+		const s140 = "b".repeat(140);
+		const s141 = "c".repeat(141);
+		const wsCollapsesTo140 = `${"d".repeat(138)}   x`; // raw 142, normalized 140
+		const wsCollapsesTo141 = `${"e".repeat(139)}   x`; // raw 143, normalized 141
 
 		const makeEntry = (slug: string, quickSummary: string, summaryOrigin?: unknown) => ({
 			slug,
@@ -710,11 +711,11 @@ test("Boundaries (119/120/121 + whitespace collapse) and prototype-pollution str
 		const raw = JSON.stringify({
 			version: 1,
 			entries: {
-				b119: makeEntry("b119", s119),
-				b120: makeEntry("b120", s120),
-				b121: makeEntry("b121", s121),
-				ws120: makeEntry("ws120", wsCollapsesTo120),
-				ws121: makeEntry("ws121", wsCollapsesTo121),
+				b139: makeEntry("b139", s139),
+				b140: makeEntry("b140", s140),
+				b141: makeEntry("b141", s141),
+				ws140: makeEntry("ws140", wsCollapsesTo140),
+				ws141: makeEntry("ws141", wsCollapsesTo141),
 				"proto-origin": makeEntry("proto-origin", "Valid summary.", "__proto__"),
 				"ctor-origin": makeEntry("ctor-origin", "Valid summary.", "constructor"),
 				"tostr-origin": makeEntry("tostr-origin", "Valid summary.", "toString"),
@@ -727,24 +728,24 @@ test("Boundaries (119/120/121 + whitespace collapse) and prototype-pollution str
 		const store = new GlossaryStore(dir);
 		store.load();
 
-		// 119 and 120: NO offload
-		assert.equal(store.get("b119")!.quickSummary, s119);
-		assert.equal(store.get("b119")!.detailsByCourse.length, 0);
-		assert.equal(store.get("b120")!.quickSummary, s120);
-		assert.equal(store.get("b120")!.detailsByCourse.length, 0);
+		// 139 and 140: NO offload
+		assert.equal(store.get("b139")!.quickSummary, s139);
+		assert.equal(store.get("b139")!.detailsByCourse.length, 0);
+		assert.equal(store.get("b140")!.quickSummary, s140);
+		assert.equal(store.get("b140")!.detailsByCourse.length, 0);
 
-		// 121: offloads full 121 chars to General and clamps quickSummary <= 120
-		assert.ok(store.get("b121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("b121")!.detailsByCourse.length, 1);
-		assert.equal(store.get("b121")!.detailsByCourse[0]!.courseTag, "General");
-		assert.equal(store.get("b121")!.detailsByCourse[0]!.markdown, s121);
+		// 141: offloads full 141 chars to General and clamps quickSummary <= 140
+		assert.ok(store.get("b141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("b141")!.detailsByCourse.length, 1);
+		assert.equal(store.get("b141")!.detailsByCourse[0]!.courseTag, "General");
+		assert.equal(store.get("b141")!.detailsByCourse[0]!.markdown, s141);
 
-		// Whitespace-collapsing boundary: 120 -> no offload, 121 -> offload normalized 121
-		assert.equal(store.get("ws120")!.quickSummary, `${"d".repeat(118)} x`);
-		assert.equal(store.get("ws120")!.detailsByCourse.length, 0);
-		assert.ok(store.get("ws121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("ws121")!.detailsByCourse.length, 1);
-		assert.equal(store.get("ws121")!.detailsByCourse[0]!.markdown, `${"e".repeat(119)} x`);
+		// Whitespace-collapsing boundary: 140 -> no offload, 141 -> offload normalized 141
+		assert.equal(store.get("ws140")!.quickSummary, `${"d".repeat(138)} x`);
+		assert.equal(store.get("ws140")!.detailsByCourse.length, 0);
+		assert.ok(store.get("ws141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("ws141")!.detailsByCourse.length, 1);
+		assert.equal(store.get("ws141")!.detailsByCourse[0]!.markdown, `${"e".repeat(139)} x`);
 
 		// Prototype-pollution summaryOrigin values sanitize to undefined on load and reject in upsert()
 		for (const slug of ["proto-origin", "ctor-origin", "tostr-origin"]) {
@@ -762,6 +763,73 @@ test("Boundaries (119/120/121 + whitespace collapse) and prototype-pollution str
 					}),
 				/summaryOrigin must be "seed", "llm", or "user"/,
 			);
+		}
+	});
+});
+
+test("loadLocaleOverrides loads known keys, clamps to MAX_LOCALE_LABEL_LEN, and fails closed on invalid/proto/symlink files", async () => {
+	await withTempDir(async (dir) => {
+		// 1. Absent locale.json -> undefined
+		assert.equal(loadLocaleOverrides(dir), undefined);
+
+		// 2. Valid locale.json with known keys, unknown key, blank value, and >120 char value
+		const localePath = path.join(dir, "locale.json");
+		fs.writeFileSync(
+			localePath,
+			JSON.stringify({
+				askAboutIt: "Ask tutor",
+				detailedNotesHeading: "Full Notes",
+				summaryHeading: "x".repeat(200),
+				mute: "   ",
+				unknownExtraKey: "must-be-ignored",
+				concept: 42,
+			}),
+			"utf8",
+		);
+		const loaded = loadLocaleOverrides(dir);
+		assert.ok(loaded);
+		assert.equal(loaded.askAboutIt, "Ask tutor");
+		assert.equal(loaded.detailedNotesHeading, "Full Notes");
+		assert.ok(loaded.summaryHeading && loaded.summaryHeading.length <= MAX_LOCALE_LABEL_LEN);
+		assert.equal(loaded.mute, undefined);
+		assert.equal(loaded.concept, undefined);
+		assert.equal("unknownExtraKey" in loaded, false);
+
+		// 3. Invalid JSON and non-object JSON -> undefined
+		fs.writeFileSync(localePath, "{broken-json", "utf8");
+		assert.equal(loadLocaleOverrides(dir), undefined);
+		fs.writeFileSync(localePath, JSON.stringify(["not", "an", "object"]), "utf8");
+		assert.equal(loadLocaleOverrides(dir), undefined);
+
+		// 4. Prototype-pollution key -> fail-closed undefined
+		fs.writeFileSync(
+			localePath,
+			'{"__proto__":{"polluted":true},"askAboutIt":"Ignored"}',
+			"utf8",
+		);
+		assert.equal(loadLocaleOverrides(dir), undefined);
+		assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+		// 5. Symlinked directory (junction on Windows) -> fail-closed undefined
+		const realSub = path.join(dir, "real-sub");
+		const linkSub = path.join(dir, "link-sub");
+		fs.mkdirSync(realSub, { recursive: true });
+		fs.writeFileSync(path.join(realSub, "locale.json"), JSON.stringify({ askAboutIt: "Symlinked" }), "utf8");
+		fs.symlinkSync(realSub, linkSub, process.platform === "win32" ? "junction" : "dir");
+		assert.equal(loadLocaleOverrides(linkSub), undefined);
+
+		// 6. File-level symlink (when platform permits) -> fail-closed undefined
+		const fileDir = path.join(dir, "file-link-dir");
+		fs.mkdirSync(fileDir, { recursive: true });
+		let createdFileLink = false;
+		try {
+			fs.symlinkSync(path.join(realSub, "locale.json"), path.join(fileDir, "locale.json"), "file");
+			createdFileLink = true;
+		} catch {
+			// Unprivileged Windows without Developer Mode blocks file symlinks; directory junction already verified lstatSync guard
+		}
+		if (createdFileLink) {
+			assert.equal(loadLocaleOverrides(fileDir), undefined);
 		}
 	});
 });

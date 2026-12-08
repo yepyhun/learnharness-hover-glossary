@@ -26,8 +26,8 @@
 	box-sizing: border-box;
 	width: max-content;
 	min-width: 200px;
-	max-width: min(288px, calc(100vw - 16px));
-	padding: 8px 11px;
+	max-width: min(320px, calc(100vw - 16px));
+	padding: 9px 12px;
 	border-radius: var(--radius, 8px);
 	border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
 	background: var(--popover, var(--card, #ffffff));
@@ -82,8 +82,8 @@
 	line-height: 1.4;
 	display: -webkit-box;
 	-webkit-box-orient: vertical;
-	-webkit-line-clamp: 3;
-	line-clamp: 3;
+	-webkit-line-clamp: 5;
+	line-clamp: 5;
 	overflow: hidden;
 	overflow-wrap: anywhere;
 	word-break: break-word;
@@ -258,6 +258,15 @@
 	border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
 	background: var(--card, transparent);
 	min-width: 0;
+}
+
+.cg-surface-section--summary {
+	background: color-mix(in srgb, var(--lh-accent, #3b82f6) 5%, var(--card, transparent));
+	border-left: 3px solid color-mix(in srgb, var(--lh-accent, #3b82f6) 60%, transparent);
+}
+
+.cg-surface-section--details {
+	border-color: color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.32)) 100%, transparent);
 }
 
 .cg-surface-section-title {

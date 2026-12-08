@@ -19,7 +19,7 @@ import {
 	TOOLTIP_HOVER_BRIDGE_MS,
 	TOOLTIP_LOOKUP_DWELL_MS,
 } from "../src/tooltip.ts";
-import { MAX_QUICK_SUMMARY_LEN, type GlossaryEntry, type GlossaryIndexItem } from "../src/types.ts";
+import { MAX_QUICK_SUMMARY_LEN, type GlossaryEntry, type GlossaryIndexItem, type GlossaryUiLabels } from "../src/types.ts";
 
 /** Exact LearnHarness host notification topic regex (`src/server/plugin-host.ts:109, 401`). */
 const HOST_NOTIFICATION_TOPIC_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
@@ -80,6 +80,7 @@ function createMockFrontendHost(options: {
 	pathname?: string;
 	entries: GlossaryEntry[];
 	loadError?: string;
+	labels?: Partial<GlossaryUiLabels>;
 }): MockHostHarness {
 	const controller = new AbortController();
 	let pathname = options.pathname ?? "/chat/chat-bio-1";
@@ -217,6 +218,7 @@ function createMockFrontendHost(options: {
 				return {
 					revision: 1,
 					entries: Array.from(entryMap.values()).map(toIndex),
+					...(options.labels ? { labels: options.labels } : {}),
 					...(options.loadError ? { loadError: options.loadError } : {}),
 				} as T;
 			}
@@ -458,7 +460,7 @@ test("Detail Surface calls surface.dispose() BEFORE openSideChat with live data-
 		);
 		assert.equal(host.sideChatCalls[0]!.opts?.sourceMessageId, "live-msg-99");
 		assert.equal(host.sideChatCalls[0]!.opts?.quote, "COPI");
-		assert.ok(host.sideChatCalls[0]!.opts?.draft?.includes("COPI"));
+		assert.equal(host.sideChatCalls[0]!.opts?.draft, undefined, "openSideChat must omit draft so composer opens empty");
 
 		// Context guard (W5): switch to Overview route -> hides Ask in side-chat, shows Open source chat
 		host.setPathname("/plugins/concept-glossary/overview");
@@ -692,19 +694,25 @@ test("BLOCKER #1 regression: createNew ('+ Add concept') transitions to detail v
 	});
 });
 
-test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback, and edit form N/120 + summaryOrigin user", async () => {
-	// 1. CSS rules for tight 288px flashcard and 3-line clamp
+test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback, Detail Drawer two-tier separation, and edit form N/140 + summaryOrigin user", async () => {
+	// 1. CSS rules for comfortable 320px tooltip, 5-line clamp, and distinct Summary vs Detailed Notes sections
 	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
 	const tooltipBlock = /\.cg-tooltip\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
-	assert.ok(tooltipBlock.includes("min(288px, calc(100vw - 16px))"), ".cg-tooltip must clamp max-width to 288px");
+	assert.ok(tooltipBlock.includes("min(320px, calc(100vw - 16px))"), ".cg-tooltip must clamp max-width to 320px");
+	assert.ok(tooltipBlock.includes("padding: 9px 12px"), ".cg-tooltip must use 9px 12px padding");
 
 	const summaryBlock = /\.cg-tooltip-summary\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
-	assert.ok(summaryBlock.includes("-webkit-line-clamp: 3"), ".cg-tooltip-summary must set -webkit-line-clamp: 3");
-	assert.ok(summaryBlock.includes("line-clamp: 3"), ".cg-tooltip-summary must set line-clamp: 3");
+	assert.ok(summaryBlock.includes("-webkit-line-clamp: 5"), ".cg-tooltip-summary must set -webkit-line-clamp: 5");
+	assert.ok(summaryBlock.includes("line-clamp: 5"), ".cg-tooltip-summary must set line-clamp: 5");
 	assert.ok(summaryBlock.includes("overflow: hidden"), ".cg-tooltip-summary must set overflow: hidden");
 	assert.ok(summaryBlock.includes("overflow-wrap: anywhere"), ".cg-tooltip-summary must keep overflow-wrap: anywhere");
 
-	// 2. Runtime DOM test: positionTooltip uses 288px fallback width on narrow 400px viewport & edit form submits N/120 + summaryOrigin: "user"
+	assert.ok(
+		/\.cg-surface-section--summary\s*\{[^}]*\}/.test(cssText),
+		"styles must visually distinguish .cg-surface-section--summary",
+	);
+
+	// 2. Runtime DOM test: positionTooltip uses 320px fallback width on narrow 400px viewport, Detail Drawer separates Summary vs Detailed Notes, & edit form submits N/140 + summaryOrigin: "user"
 	await withDom(async (dom) => {
 		Object.defineProperty(dom.window, "innerWidth", { value: 400, configurable: true });
 		const host = createMockFrontendHost({
@@ -734,7 +742,7 @@ test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback,
 		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true, searchDebounceMs: 0 });
 		const dec = host.decorators[0]!;
 
-		// Trigger near right edge of 400px viewport with unmeasured tooltip (width 0 -> fallback 288 -> left = 400 - 288 - 8 = 104px)
+		// Trigger near right edge of 400px viewport with unmeasured tooltip (width 0 -> fallback 320 -> left = 400 - 320 - 8 = 72px)
 		const span = document.createElement("span");
 		span.getBoundingClientRect = () =>
 			({ left: 360, top: 100, right: 390, bottom: 120, width: 30, height: 20, x: 360, y: 100, toJSON: () => ({}) }) as DOMRect;
@@ -749,9 +757,70 @@ test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback,
 		});
 		const tipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
 		assert.ok(tipEl, "tooltip should open on keyboard focus");
-		assert.equal(tipEl.style.left, "104px", "positionTooltip fallback width must be 288px (400 - 288 - 8 = 104px)");
+		assert.equal(tipEl.style.left, "72px", "positionTooltip fallback width must be 320px (400 - 320 - 8 = 72px)");
 
-		// Edit form: maxLength === 120, live N/120 counter, submits summaryOrigin: "user"
+		// Tooltip footer on non-chat route: NO Details button, Ask about it hidden outside /chat/*, Mute kept
+		assert.equal(tipEl.querySelector('[data-action="details"]'), null, "tooltip must not render redundant Details button");
+		assert.equal(tipEl.querySelector('[data-action="ask-side-chat"]'), null, "Ask about it must be hidden outside /chat/*");
+		assert.ok(tipEl.querySelector('[data-action="mute"]'), "tooltip must retain Mute button");
+
+		// Switch to /chat/* -> tooltip footer shows "Ask about it" (NO Details), closes immediately & opens side-chat + records lookup
+		host.setPathname("/chat/chat-tip-7");
+		const msgWrap = document.createElement("div");
+		msgWrap.setAttribute("data-source-message-id", "msg-tip-77");
+		const chatSpan = document.createElement("span");
+		chatSpan.textContent = "COPI";
+		chatSpan.getBoundingClientRect = () =>
+			({ left: 100, top: 100, right: 140, bottom: 120, width: 40, height: 20, x: 100, y: 100, toJSON: () => ({}) }) as DOMRect;
+		msgWrap.appendChild(chatSpan);
+		document.body.appendChild(msgWrap);
+
+		dec.onEnter?.({
+			element: chatSpan,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "keyboard",
+		});
+		const chatTipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
+		assert.ok(chatTipEl, "tooltip should open on /chat/*");
+		assert.equal(chatTipEl.querySelector('[data-action="details"]'), null, "tooltip must not render Details button on /chat/*");
+		const askTipBtn = chatTipEl.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
+		assert.ok(askTipBtn, "tooltip must render Ask about it on /chat/*");
+		assert.equal(askTipBtn.textContent, "Ask about it");
+
+		const lookupsBeforeAsk = host.rpcCalls.filter((c) => c.op === "glossary.recordLookup").length;
+		askTipBtn.click();
+		assert.equal(document.body.querySelector(".cg-tooltip"), null, "clicking Ask about it must close tooltip immediately");
+		assert.equal(host.sideChatCalls.length, 1);
+		assert.equal(host.sideChatCalls[0]!.opts?.sourceMessageId, "msg-tip-77");
+		assert.equal(host.sideChatCalls[0]!.opts?.quote, "COPI");
+		assert.equal(host.sideChatCalls[0]!.opts?.draft, undefined, "tooltip Ask about it must omit draft");
+		assert.equal(
+			host.rpcCalls.filter((c) => c.op === "glossary.recordLookup").length,
+			lookupsBeforeAsk + 1,
+			"Ask about it must record lookup",
+		);
+
+		// Click underlined term span (onActivate) -> opens Detail Drawer separating top Summary from deeper Detailed Notes
+		dec.onActivate?.({
+			element: chatSpan,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		const summarySec = host.surfaceContainer!.querySelector('section[data-section="summary"]') as HTMLElement | null;
+		const detailsSec = host.surfaceContainer!.querySelector('section[data-section="details"]') as HTMLElement | null;
+		assert.ok(summarySec, "detail drawer must render summary section");
+		assert.ok(summarySec.classList.contains("cg-surface-section--summary"));
+		assert.equal(summarySec.querySelector(".cg-surface-section-title")?.textContent, "Summary");
+		assert.ok(detailsSec, "detail drawer must render detailed notes section");
+		assert.ok(detailsSec.classList.contains("cg-surface-section--details"));
+		assert.equal(detailsSec.querySelector(".cg-surface-section-title")?.textContent, "Detailed Notes");
+
+		// Edit form: maxLength === 140, live N/140 counter, submits summaryOrigin: "user"
 		const container = document.createElement("div");
 		document.body.appendChild(container);
 		const mountCtrl = new AbortController();
@@ -762,14 +831,14 @@ test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback,
 		const form = host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement;
 		const summaryArea = form.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement;
 		const counter = form.querySelector(".cg-tabular") as HTMLElement;
-		assert.equal(MAX_QUICK_SUMMARY_LEN, 120);
-		assert.equal(summaryArea.maxLength, 120);
-		assert.equal(counter.textContent, "0/120");
+		assert.equal(MAX_QUICK_SUMMARY_LEN, 140);
+		assert.equal(summaryArea.maxLength, 140);
+		assert.equal(counter.textContent, "0/140");
 
 		(form.querySelector('input[name="term"]') as HTMLInputElement).value = "KDEL";
 		summaryArea.value = "ER return tag.";
 		summaryArea.dispatchEvent(new Event("input"));
-		assert.equal(counter.textContent, "14/120");
+		assert.equal(counter.textContent, "14/140");
 
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await new Promise((r) => setTimeout(r, 20));
@@ -803,7 +872,8 @@ test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback,
 		const narrowTip = document.body.querySelector('.cg-tooltip[data-slug="iupac-worst"]') as HTMLElement | null;
 		assert.ok(narrowTip, "narrow 320px viewport must render unbreakable IUPAC tooltip");
 		const parsedLeft = Number.parseInt(narrowTip.style.left, 10);
-		assert.ok(parsedLeft >= 8 && parsedLeft <= 320 - 288 - 8, `tooltip left ${parsedLeft}px must stay within 320px viewport margins`);
+		const expectedMaxLeft = 320 - Math.min(320, 320 - 16) - 8;
+		assert.ok(parsedLeft >= 8 && parsedLeft <= expectedMaxLeft, `tooltip left ${parsedLeft}px must stay within 320px viewport margins`);
 		assert.equal(narrowTip.querySelector(".cg-tooltip-title")?.textContent, iupac200);
 		assert.equal(narrowTip.querySelector(".cg-tooltip-summary")?.textContent, iupac200.slice(0, MAX_QUICK_SUMMARY_LEN));
 		disposeNarrow();
@@ -848,6 +918,91 @@ test("onNotification enforces host topic regex and refreshes inline decorators o
 			"glossary.updated notification must refresh inline matcher with new terms",
 		);
 
+		dispose();
+	});
+});
+
+test("locale.json overrides from glossary.index customize tooltip, detail surface, and overview labels while keeping side-chat draft empty", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({
+			pathname: "/chat/chat-locale-1",
+			entries: [SAMPLE_COPI],
+			labels: {
+				concept: "Term",
+				askAboutIt: "Ask tutor",
+				askInSideChat: "Ask tutor in chat",
+				mute: "Hide term",
+				summaryHeading: "Quick Summary",
+				detailedNotesHeading: "Full Notes",
+				addConcept: "+ New term",
+			},
+		});
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true, searchDebounceMs: 0 });
+		const dec = host.decorators[0]!;
+
+		const msgWrap = document.createElement("div");
+		msgWrap.setAttribute("data-source-message-id", "msg-loc-5");
+		const span = document.createElement("span");
+		span.textContent = "COPI";
+		msgWrap.appendChild(span);
+		document.body.appendChild(msgWrap);
+
+		// Hover tooltip renders overridden labels and opens side-chat with quote only (no draft)
+		dec.onEnter?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "keyboard",
+		});
+		const tipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
+		assert.ok(tipEl);
+		assert.equal(tipEl.querySelector(".cg-badge")?.textContent, "Term");
+		assert.equal(tipEl.querySelector('[data-action="details"]'), null);
+		const askTipBtn = tipEl.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
+		const muteTipBtn = tipEl.querySelector('[data-action="mute"]') as HTMLButtonElement | null;
+		assert.equal(askTipBtn?.textContent, "Ask tutor");
+		assert.equal(muteTipBtn?.textContent, "Hide term");
+
+		askTipBtn!.click();
+		assert.equal(host.sideChatCalls.length, 1);
+		assert.equal(host.sideChatCalls[0]!.opts?.sourceMessageId, "msg-loc-5");
+		assert.equal(host.sideChatCalls[0]!.opts?.quote, "COPI");
+		assert.equal(host.sideChatCalls[0]!.opts?.draft, undefined);
+
+		// Click underlined span -> Detail Drawer renders overridden headings & Ask button with quote only (no draft)
+		dec.onActivate?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(
+			host.surfaceContainer!.querySelector('section[data-section="summary"] .cg-surface-section-title')?.textContent,
+			"Quick Summary",
+		);
+		assert.equal(
+			host.surfaceContainer!.querySelector('section[data-section="details"] .cg-surface-section-title')?.textContent,
+			"Full Notes",
+		);
+		const surfaceAskBtn = host.surfaceContainer!.querySelector('[data-action="ask-side-chat"]') as HTMLButtonElement | null;
+		assert.equal(surfaceAskBtn?.textContent, "Ask tutor in chat");
+		surfaceAskBtn!.click();
+		assert.equal(host.sideChatCalls.length, 2);
+		assert.equal(host.sideChatCalls[1]!.opts?.sourceMessageId, "msg-loc-5");
+		assert.equal(host.sideChatCalls[1]!.opts?.quote, "COPI");
+		assert.equal(host.sideChatCalls[1]!.opts?.draft, undefined);
+
+		// Overview view picks up overridden addConcept label
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const mountCtrl = new AbortController();
+		host.views.get("overview")!.mount(container, mountCtrl.signal);
+		assert.equal(container.querySelector('[data-action="add-concept"]')?.textContent, "+ New term");
+
+		mountCtrl.abort();
 		dispose();
 	});
 });

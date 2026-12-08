@@ -13,11 +13,14 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
+	DEFAULT_GLOSSARY_LABELS,
 	MAX_QUICK_SUMMARY_LEN,
 	MAX_TERM_LEN,
 	MOST_LOOKED_UP_THRESHOLD,
+	formatGlossaryLabel,
 	type GlossaryEntry,
 	type GlossaryKind,
+	type GlossaryUiLabels,
 	type GlossaryUpsertInput,
 } from "./types.ts";
 
@@ -31,6 +34,7 @@ export interface DetailSurfaceOptions {
 	initialEdit?: boolean;
 	trigger?: PluginInlineDecoratorEvent;
 	signal?: AbortSignal;
+	labels?: Readonly<GlossaryUiLabels>;
 	recordLookup(slug: string): void;
 	onMutated?: () => void;
 }
@@ -62,6 +66,7 @@ export function openDetailSurface(
 		options.recordLookup(options.slug);
 	}
 
+	const labels = options.labels ?? DEFAULT_GLOSSARY_LABELS;
 	let handleRef: PluginWidgetHandle<PluginSurfaceProps> | null = null;
 	let currentEntry: GlossaryEntry | null = null;
 	let editing = options.createNew === true || options.initialEdit === true;
@@ -101,6 +106,7 @@ export function openDetailSurface(
 		if (editing) {
 			renderEditForm(root, currentEntry, ctx, {
 				isNew: !currentEntry,
+				labels,
 				onCancel: () => {
 					if (!currentEntry) {
 						handleRef?.dispose();
@@ -151,21 +157,21 @@ export function openDetailSurface(
 
 		const kindBadge = document.createElement("span");
 		kindBadge.className = "cg-badge";
-		kindBadge.textContent = entry.kind === "process" ? "Process" : "Concept";
+		kindBadge.textContent = entry.kind === "process" ? labels.process : labels.concept;
 		badges.appendChild(kindBadge);
 
 		if (entry.lookupCount >= MOST_LOOKED_UP_THRESHOLD) {
 			const lookupBadge = document.createElement("span");
 			lookupBadge.className = "cg-badge cg-badge--lookup";
 			lookupBadge.setAttribute("data-testid", "lookup-badge");
-			lookupBadge.textContent = `Looked up ${entry.lookupCount}\u00d7`;
+			lookupBadge.textContent = formatGlossaryLabel(labels, "lookedUpCount", { count: entry.lookupCount });
 			badges.appendChild(lookupBadge);
 		}
 
 		if (entry.muted) {
 			const mutedBadge = document.createElement("span");
 			mutedBadge.className = "cg-badge cg-badge--muted";
-			mutedBadge.textContent = "Muted";
+			mutedBadge.textContent = labels.muted;
 			badges.appendChild(mutedBadge);
 		}
 
@@ -182,19 +188,17 @@ export function openDetailSurface(
 			askBtn.type = "button";
 			askBtn.className = "cg-btn cg-btn--primary";
 			askBtn.setAttribute("data-action", "ask-side-chat");
-			askBtn.textContent = "Ask in side-chat";
+			askBtn.textContent = labels.askInSideChat;
 			askBtn.addEventListener("click", () => {
 				// 1. Read live sourceMessageId BEFORE disposing surface
 				const liveSourceMessageId = readLiveSourceMessageId(options.trigger, entry);
 				const quote = options.trigger?.matchedText?.trim() || entry.term;
-				const draft = `Explain "${entry.term}" in more detail here.`;
 				// 2. Dispose surface FIRST so host clears inert before side-thread focuses
 				handleRef?.dispose();
-				// 3. Open side-chat (never auto-sends)
+				// 3. Open side-chat with quote only (empty composer, never pre-fills draft)
 				ctx.app.openSideChat({
 					...(liveSourceMessageId ? { sourceMessageId: liveSourceMessageId } : {}),
 					quote,
-					draft,
 					anchor: null,
 				});
 			});
@@ -205,7 +209,7 @@ export function openDetailSurface(
 			openSessionBtn.type = "button";
 			openSessionBtn.className = "cg-btn cg-btn--primary";
 			openSessionBtn.setAttribute("data-action", "open-source-session");
-			openSessionBtn.textContent = "Open source chat";
+			openSessionBtn.textContent = labels.openSourceChat;
 			openSessionBtn.addEventListener("click", () => {
 				handleRef?.dispose();
 				ctx.app.openSession(firstChatId);
@@ -217,7 +221,7 @@ export function openDetailSurface(
 		muteBtn.type = "button";
 		muteBtn.className = "cg-btn";
 		muteBtn.setAttribute("data-action", "toggle-mute");
-		muteBtn.textContent = entry.muted ? "Unmute" : "Already know (mute)";
+		muteBtn.textContent = entry.muted ? labels.unmute : labels.alreadyKnow;
 		muteBtn.addEventListener("click", async () => {
 			try {
 				const res = await ctx.call<{ entry: GlossaryEntry }>("glossary.mute", {
@@ -239,7 +243,7 @@ export function openDetailSurface(
 		editBtn.type = "button";
 		editBtn.className = "cg-btn";
 		editBtn.setAttribute("data-action", "edit");
-		editBtn.textContent = "Edit";
+		editBtn.textContent = labels.edit;
 		editBtn.addEventListener("click", () => {
 			editing = true;
 			confirmDelete = false;
@@ -252,7 +256,7 @@ export function openDetailSurface(
 			deleteBtn.type = "button";
 			deleteBtn.className = "cg-btn cg-btn--danger";
 			deleteBtn.setAttribute("data-action", "delete");
-			deleteBtn.textContent = "Delete";
+			deleteBtn.textContent = labels.delete;
 			deleteBtn.addEventListener("click", () => {
 				confirmDelete = true;
 				render(container, signal);
@@ -263,7 +267,7 @@ export function openDetailSurface(
 			confirmBtn.type = "button";
 			confirmBtn.className = "cg-btn cg-btn--danger";
 			confirmBtn.setAttribute("data-action", "confirm-delete");
-			confirmBtn.textContent = "Confirm delete";
+			confirmBtn.textContent = labels.confirmDelete;
 			confirmBtn.addEventListener("click", async () => {
 				try {
 					await ctx.call("glossary.delete", { slug: entry.slug });
@@ -280,7 +284,7 @@ export function openDetailSurface(
 			const cancelDelBtn = document.createElement("button");
 			cancelDelBtn.type = "button";
 			cancelDelBtn.className = "cg-btn cg-btn--ghost";
-			cancelDelBtn.textContent = "Cancel";
+			cancelDelBtn.textContent = labels.cancel;
 			cancelDelBtn.addEventListener("click", () => {
 				confirmDelete = false;
 				render(container, signal);
@@ -297,12 +301,13 @@ export function openDetailSurface(
 			root.appendChild(errEl);
 		}
 
-		// Quick summary
+		// Tier 1: Compact Summary (hover essence)
 		const summarySec = document.createElement("section");
-		summarySec.className = "cg-surface-section";
+		summarySec.className = "cg-surface-section cg-surface-section--summary";
+		summarySec.setAttribute("data-section", "summary");
 		const summaryHeading = document.createElement("h3");
 		summaryHeading.className = "cg-surface-section-title";
-		summaryHeading.textContent = "Summary";
+		summaryHeading.textContent = labels.summaryHeading;
 		summarySec.appendChild(summaryHeading);
 
 		const summaryText = document.createElement("p");
@@ -322,9 +327,10 @@ export function openDetailSurface(
 		if (entry.processSteps && entry.processSteps.length > 0) {
 			const stepsSec = document.createElement("section");
 			stepsSec.className = "cg-surface-section";
+			stepsSec.setAttribute("data-section", "process-steps");
 			const stepsHeading = document.createElement("h3");
 			stepsHeading.className = "cg-surface-section-title";
-			stepsHeading.textContent = "Process Steps";
+			stepsHeading.textContent = labels.processStepsHeading;
 			stepsSec.appendChild(stepsHeading);
 
 			const list = document.createElement("ol");
@@ -338,13 +344,14 @@ export function openDetailSurface(
 			root.appendChild(stepsSec);
 		}
 
-		// Course / semester detail history (omitted if empty)
+		// Tier 2: Detailed Notes (full explanation / course history, omitted if empty)
 		if (entry.detailsByCourse.length > 0) {
 			const detailsSec = document.createElement("section");
-			detailsSec.className = "cg-surface-section";
+			detailsSec.className = "cg-surface-section cg-surface-section--details";
+			detailsSec.setAttribute("data-section", "details");
 			const detailsHeading = document.createElement("h3");
 			detailsHeading.className = "cg-surface-section-title";
-			detailsHeading.textContent = "Course Notes";
+			detailsHeading.textContent = labels.detailedNotesHeading;
 			detailsSec.appendChild(detailsHeading);
 
 			for (const detail of entry.detailsByCourse) {
@@ -375,9 +382,10 @@ export function openDetailSurface(
 		if (entry.sources.length > 0) {
 			const sourcesSec = document.createElement("section");
 			sourcesSec.className = "cg-surface-section";
+			sourcesSec.setAttribute("data-section", "sources");
 			const sourcesHeading = document.createElement("h3");
 			sourcesHeading.className = "cg-surface-section-title";
-			sourcesHeading.textContent = "Sources";
+			sourcesHeading.textContent = labels.sourcesHeading;
 			sourcesSec.appendChild(sourcesHeading);
 
 			for (const source of entry.sources) {
@@ -406,7 +414,7 @@ export function openDetailSurface(
 					openBtn.type = "button";
 					openBtn.className = "cg-btn cg-btn--xs";
 					openBtn.setAttribute("data-action", "open-session");
-					openBtn.textContent = "Open chat";
+					openBtn.textContent = labels.openChat;
 					openBtn.addEventListener("click", () => {
 						handleRef?.dispose();
 						ctx.app.openSession(source.chatId);
@@ -462,16 +470,18 @@ function renderEditForm(
 	ctx: PluginFrontendContext,
 	callbacks: {
 		isNew: boolean;
+		labels: Readonly<GlossaryUiLabels>;
 		onCancel: () => void;
 		onSaved: (entry: GlossaryEntry) => void;
 	},
 ): void {
+	const { labels } = callbacks;
 	const form = document.createElement("form");
 	form.className = "cg-form";
 
 	const heading = document.createElement("h2");
 	heading.className = "cg-surface-title";
-	heading.textContent = callbacks.isNew ? "Add Glossary Concept" : `Edit: ${existing?.term ?? ""}`;
+	heading.textContent = callbacks.isNew ? "Add Glossary Concept" : `${labels.edit}: ${existing?.term ?? ""}`;
 	form.appendChild(heading);
 
 	// Term input
@@ -492,7 +502,7 @@ function renderEditForm(
 	const kindSelect = document.createElement("select");
 	kindSelect.className = "cg-select";
 	kindSelect.name = "kind";
-	for (const [val, label] of [["concept", "Concept"], ["process", "Process"]] as const) {
+	for (const [val, label] of [["concept", labels.concept], ["process", labels.process]] as const) {
 		const opt = document.createElement("option");
 		opt.value = val;
 		opt.textContent = label;
@@ -503,13 +513,13 @@ function renderEditForm(
 	kindWrap.appendChild(kindSelect);
 	form.appendChild(kindWrap);
 
-	// Quick summary with live N/120 tabular counter
+	// Quick summary with live N/140 tabular counter
 	const summaryWrap = document.createElement("div");
 	summaryWrap.className = "cg-field";
 	const summaryLabel = document.createElement("label");
 	summaryLabel.className = "cg-field-label";
 	const summaryTextSpan = document.createElement("span");
-	summaryTextSpan.textContent = "Quick summary";
+	summaryTextSpan.textContent = labels.summaryHeading;
 	const summaryCounter = document.createElement("span");
 	summaryCounter.className = "cg-tabular";
 	summaryLabel.appendChild(summaryTextSpan);
@@ -518,7 +528,7 @@ function renderEditForm(
 	summaryInput.className = "cg-textarea";
 	summaryInput.name = "quickSummary";
 	summaryInput.maxLength = MAX_QUICK_SUMMARY_LEN;
-	summaryInput.placeholder = `Instant plain-language hover cue (max ${MAX_QUICK_SUMMARY_LEN} chars)`;
+	summaryInput.placeholder = `Crisp hover summary with core terms (max ${MAX_QUICK_SUMMARY_LEN} chars)`;
 	summaryInput.value = existing?.quickSummary ?? "";
 	const updateCounter = () => {
 		summaryCounter.textContent = `${summaryInput.value.length}/${MAX_QUICK_SUMMARY_LEN}`;
@@ -554,9 +564,9 @@ function renderEditForm(
 	});
 	form.appendChild(courseField.wrapper);
 
-	const detailField = createField("Detailed notes (Markdown)", "textarea", {
+	const detailField = createField(`${labels.detailedNotesHeading} (Markdown)`, "textarea", {
 		value: firstDetail?.markdown ?? "",
-		placeholder: "Optional deeper explanation or exam takeaways",
+		placeholder: "Fuller explanation, mechanisms, quantitative facts, or exam takeaways",
 		name: "detail",
 	});
 	form.appendChild(detailField.wrapper);
@@ -572,13 +582,13 @@ function renderEditForm(
 	saveBtn.type = "submit";
 	saveBtn.className = "cg-btn cg-btn--primary";
 	saveBtn.setAttribute("data-action", "save");
-	saveBtn.textContent = "Save";
+	saveBtn.textContent = labels.save;
 	btnRow.appendChild(saveBtn);
 
 	const cancelBtn = document.createElement("button");
 	cancelBtn.type = "button";
 	cancelBtn.className = "cg-btn";
-	cancelBtn.textContent = "Cancel";
+	cancelBtn.textContent = labels.cancel;
 	cancelBtn.addEventListener("click", callbacks.onCancel);
 	btnRow.appendChild(cancelBtn);
 

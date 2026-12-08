@@ -12,9 +12,12 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { openDetailSurface } from "./detail-surface.ts";
 import {
+	DEFAULT_GLOSSARY_LABELS,
 	MOST_LOOKED_UP_THRESHOLD,
 	foldText,
+	formatGlossaryLabel,
 	type GlossaryIndexItem,
+	type GlossaryUiLabels,
 } from "./types.ts";
 
 export const OVERVIEW_PAGE_SIZE = 50;
@@ -81,6 +84,7 @@ export function filterAndSortOverviewEntries(
 export interface OverviewViewDeps {
 	ctx: PluginFrontendContext;
 	getSnapshot(): { entries: GlossaryIndexItem[]; loadError?: string };
+	getLabels?: () => Readonly<GlossaryUiLabels>;
 	subscribe(listener: () => void): () => void;
 	recordLookup(slug: string): void;
 	refreshIndex(): Promise<void>;
@@ -120,15 +124,17 @@ export function mountOverviewView(
 	countEl.setAttribute("data-testid", "overview-count");
 	topBar.appendChild(countEl);
 
+	const getLabels = (): Readonly<GlossaryUiLabels> => deps.getLabels?.() ?? DEFAULT_GLOSSARY_LABELS;
 	const addBtn = document.createElement("button");
 	addBtn.type = "button";
 	addBtn.className = "cg-btn cg-btn--primary";
 	addBtn.setAttribute("data-action", "add-concept");
-	addBtn.textContent = "+ Add concept";
+	addBtn.textContent = getLabels().addConcept;
 	addBtn.addEventListener("click", () => {
 		openDetailSurface(deps.ctx, {
 			createNew: true,
 			signal,
+			labels: getLabels(),
 			recordLookup: deps.recordLookup,
 			onMutated: () => {
 				void deps.refreshIndex();
@@ -144,7 +150,7 @@ export function mountOverviewView(
 	const searchInput = document.createElement("input");
 	searchInput.type = "search";
 	searchInput.className = "cg-input";
-	searchInput.placeholder = "Search concepts, aliases, or notes...";
+	searchInput.placeholder = getLabels().searchPlaceholder;
 	searchInput.setAttribute("aria-label", "Search glossary concepts");
 	searchInput.addEventListener("input", () => {
 		if (searchTimer !== null) clearTimeout(searchTimer);
@@ -214,7 +220,7 @@ export function mountOverviewView(
 	const paginationHost = document.createElement("div");
 	root.appendChild(paginationHost);
 
-	const renderCourseOptions = (entries: readonly GlossaryIndexItem[]) => {
+	const renderCourseOptions = (entries: readonly GlossaryIndexItem[], labels: Readonly<GlossaryUiLabels>) => {
 		const tags = Array.from(
 			new Set(entries.flatMap((e) => e.courseTags)),
 		).sort((a, b) => a.localeCompare(b));
@@ -230,7 +236,7 @@ export function mountOverviewView(
 		courseSelect.textContent = "";
 		const allOpt = document.createElement("option");
 		allOpt.value = "all";
-		allOpt.textContent = "All courses";
+		allOpt.textContent = labels.allCourses;
 		courseSelect.appendChild(allOpt);
 		for (const tag of tags) {
 			const opt = document.createElement("option");
@@ -244,6 +250,14 @@ export function mountOverviewView(
 	const renderList = () => {
 		if (signal.aborted) return;
 		const { entries, loadError } = deps.getSnapshot();
+		const labels = getLabels();
+
+		// Keep persistent shell labels synced with live locale overrides
+		addBtn.textContent = labels.addConcept;
+		searchInput.placeholder = labels.searchPlaceholder;
+		modeButtons.get("active")!.textContent = labels.filterAll;
+		modeButtons.get("most_looked_up")!.textContent = labels.mostLookedUp;
+		modeButtons.get("muted")!.textContent = labels.filterMuted;
 
 		// Recovery banner
 		bannerHost.textContent = "";
@@ -267,7 +281,7 @@ export function mountOverviewView(
 			bannerHost.appendChild(banner);
 		}
 
-		renderCourseOptions(entries);
+		renderCourseOptions(entries, labels);
 
 		const matching = filterAndSortOverviewEntries(entries, state);
 		const totalPages = Math.max(1, Math.ceil(matching.length / OVERVIEW_PAGE_SIZE));
@@ -284,13 +298,13 @@ export function mountOverviewView(
 			empty.className = "cg-empty";
 			empty.setAttribute("data-testid", "overview-empty");
 			const txt = document.createElement("p");
-			txt.textContent = "No concepts yet. Study a session or add your first concept.";
+			txt.textContent = labels.emptyState;
 			empty.appendChild(txt);
 
 			const cta = document.createElement("button");
 			cta.type = "button";
 			cta.className = "cg-btn cg-btn--primary";
-			cta.textContent = "+ Add concept";
+			cta.textContent = labels.addConcept;
 			cta.addEventListener("click", () => addBtn.click());
 			empty.appendChild(cta);
 			listHost.appendChild(empty);
@@ -348,6 +362,7 @@ export function mountOverviewView(
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
 					signal,
+					labels: getLabels(),
 					recordLookup: deps.recordLookup,
 					onMutated: () => {
 						void deps.refreshIndex();
@@ -372,13 +387,13 @@ export function mountOverviewView(
 
 			const kindBadge = document.createElement("span");
 			kindBadge.className = "cg-badge";
-			kindBadge.textContent = item.kind === "process" ? "Process" : "Concept";
+			kindBadge.textContent = item.kind === "process" ? labels.process : labels.concept;
 			head.appendChild(kindBadge);
 
 			if (item.lookupCount >= MOST_LOOKED_UP_THRESHOLD) {
 				const lookupBadge = document.createElement("span");
 				lookupBadge.className = "cg-badge cg-badge--lookup";
-				lookupBadge.textContent = `Looked up ${item.lookupCount}\u00d7`;
+				lookupBadge.textContent = formatGlossaryLabel(labels, "lookedUpCount", { count: item.lookupCount });
 				head.appendChild(lookupBadge);
 			}
 
@@ -398,7 +413,7 @@ export function mountOverviewView(
 			muteBtn.type = "button";
 			muteBtn.className = "cg-btn cg-btn--xs";
 			muteBtn.setAttribute("data-action", item.muted ? "unmute" : "mute");
-			muteBtn.textContent = item.muted ? "Unmute" : "Mute";
+			muteBtn.textContent = item.muted ? labels.unmute : labels.mute;
 			muteBtn.addEventListener("click", async (ev) => {
 				ev.stopPropagation();
 				try {
@@ -414,13 +429,14 @@ export function mountOverviewView(
 			editBtn.type = "button";
 			editBtn.className = "cg-btn cg-btn--xs";
 			editBtn.setAttribute("data-action", "edit");
-			editBtn.textContent = "Edit";
+			editBtn.textContent = labels.edit;
 			editBtn.addEventListener("click", (ev) => {
 				ev.stopPropagation();
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
 					initialEdit: true,
 					signal,
+					labels: getLabels(),
 					recordLookup: deps.recordLookup,
 					onMutated: () => {
 						void deps.refreshIndex();
@@ -434,7 +450,7 @@ export function mountOverviewView(
 				confirmBtn.type = "button";
 				confirmBtn.className = "cg-btn cg-btn--xs cg-btn--danger";
 				confirmBtn.setAttribute("data-action", "confirm-delete");
-				confirmBtn.textContent = "Confirm";
+				confirmBtn.textContent = labels.confirmDelete;
 				confirmBtn.addEventListener("click", async (ev) => {
 					ev.stopPropagation();
 					confirmingDeleteSlug = null;
@@ -451,7 +467,7 @@ export function mountOverviewView(
 				delBtn.type = "button";
 				delBtn.className = "cg-btn cg-btn--xs cg-btn--danger";
 				delBtn.setAttribute("data-action", "delete");
-				delBtn.textContent = "Delete";
+				delBtn.textContent = labels.delete;
 				delBtn.addEventListener("click", (ev) => {
 					ev.stopPropagation();
 					confirmingDeleteSlug = item.slug;

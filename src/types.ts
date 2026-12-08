@@ -9,7 +9,8 @@ export const GLOSSARY_STORE_VERSION = 1 as const;
 export const GLOSSARY_UPDATED_TOPIC = "glossary.updated";
 
 export const MAX_TERM_LEN = 120;
-export const MAX_QUICK_SUMMARY_LEN = 120;
+export const MAX_QUICK_SUMMARY_LEN = 140;
+export const MAX_LOCALE_LABEL_LEN = 120;
 export const MAX_DETAIL_MARKDOWN_LEN = 2000;
 export const MAX_COURSE_TAG_LEN = 80;
 export const MAX_COURSE_DETAILS = 20;
@@ -92,9 +93,72 @@ export interface GlossaryIndexItem {
 	updatedAt: string;
 }
 
+export interface GlossaryUiLabels {
+	concept: string;
+	process: string;
+	askAboutIt: string;
+	askInSideChat: string;
+	mute: string;
+	unmute: string;
+	alreadyKnow: string;
+	muted: string;
+	lookedUpCount: string;
+	summaryHeading: string;
+	detailedNotesHeading: string;
+	processStepsHeading: string;
+	sourcesHeading: string;
+	edit: string;
+	delete: string;
+	confirmDelete: string;
+	save: string;
+	cancel: string;
+	addConcept: string;
+	searchPlaceholder: string;
+	mostLookedUp: string;
+	filterAll: string;
+	filterMuted: string;
+	allCourses: string;
+	addToGlossary: string;
+	openSourceChat: string;
+	openChat: string;
+	emptyState: string;
+}
+
+export const DEFAULT_GLOSSARY_LABELS: Readonly<GlossaryUiLabels> = Object.freeze({
+	concept: "Concept",
+	process: "Process",
+	askAboutIt: "Ask about it",
+	askInSideChat: "Ask in side-chat",
+	mute: "Mute",
+	unmute: "Unmute",
+	alreadyKnow: "Already know (mute)",
+	muted: "Muted",
+	lookedUpCount: "Looked up {count}\u00d7",
+	summaryHeading: "Summary",
+	detailedNotesHeading: "Detailed Notes",
+	processStepsHeading: "Process Steps",
+	sourcesHeading: "Sources",
+	edit: "Edit",
+	delete: "Delete",
+	confirmDelete: "Confirm delete",
+	save: "Save",
+	cancel: "Cancel",
+	addConcept: "+ Add concept",
+	searchPlaceholder: "Search concepts, aliases, or notes...",
+	mostLookedUp: "Most looked up",
+	filterAll: "All",
+	filterMuted: "Muted",
+	allCourses: "All courses",
+	addToGlossary: "+ Glossary",
+	openSourceChat: "Open source chat",
+	openChat: "Open chat",
+	emptyState: "No concepts yet. Study a session or add your first concept.",
+});
+
 export interface GlossaryIndexResponse {
 	revision: number;
 	entries: GlossaryIndexItem[];
+	labels?: Partial<GlossaryUiLabels>;
 	loadError?: string;
 }
 
@@ -264,4 +328,31 @@ export function toIndexItem(entry: GlossaryEntry): GlossaryIndexItem {
 		...(entry.lastLookedUpAt !== undefined ? { lastLookedUpAt: entry.lastLookedUpAt } : {}),
 		updatedAt: entry.updatedAt,
 	};
+}
+
+export function mergeGlossaryLabels(overrides?: Partial<GlossaryUiLabels> | null): GlossaryUiLabels {
+	const merged: GlossaryUiLabels = { ...DEFAULT_GLOSSARY_LABELS };
+	if (!overrides || typeof overrides !== "object") return merged;
+	for (const key of Object.keys(DEFAULT_GLOSSARY_LABELS) as Array<keyof GlossaryUiLabels>) {
+		const raw = overrides[key];
+		if (typeof raw === "string") {
+			const clean = clampText(raw, MAX_LOCALE_LABEL_LEN);
+			if (clean) merged[key] = clean;
+		}
+	}
+	return merged;
+}
+
+export function formatGlossaryLabel(
+	labels: Readonly<GlossaryUiLabels>,
+	key: keyof GlossaryUiLabels,
+	vars?: Record<string, string | number>,
+): string {
+	let text = labels[key] || DEFAULT_GLOSSARY_LABELS[key];
+	if (vars) {
+		for (const [k, v] of Object.entries(vars)) {
+			text = text.replace(`{${k}}`, () => String(v));
+		}
+	}
+	return text;
 }

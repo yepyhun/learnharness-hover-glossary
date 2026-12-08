@@ -618,8 +618,9 @@ export function buildSystemPrompt(mode: "preseed" | "delta" | "selection", maxEn
 		"Keep terms in the exact language used by the source text.",
 		"Split every distinct concept, sub-phase, variant, or contrasted partner into its own entry (one atomic concept per entry).",
 		"Use aliases strictly for true synonyms, abbreviations, or alternate spellings of that exact same concept.",
-		`Write quickSummary (<= ${MAX_QUICK_SUMMARY_LEN} chars) as an instant plain-language mental cue ('oh yeah, that's what this is') using simple everyday logic or a concrete role/image, scannable in one glance. Put exact definitions, mechanisms, quantitative details, and nuances into detail (and ordered processSteps for processes).`,
-		`Return ONLY valid JSON: {"entries":[{"term":"...","kind":"concept"|"process","aliases":["..."],"strictCase":false,"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"optional richer markdown note","courseTag":"optional subject/course label"}]}`,
+		`Write quickSummary (<= ${MAX_QUICK_SUMMARY_LEN} chars) as a crisp, scannable hover essence stating what it is and its core role in direct, clear language while keeping essential domain terms.`,
+		"ALWAYS include detail for every substantive entry: a fuller Markdown explanation for the clicked full view covering exact mechanisms, structural/quantitative facts, and key distinctions — expand on quickSummary rather than repeating it (and include ordered processSteps for processes).",
+		`Return ONLY valid JSON: {"entries":[{"term":"...","kind":"concept"|"process","aliases":["..."],"strictCase":false,"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"fuller markdown explanation for detail view","courseTag":"optional subject/course label"}]}`,
 		'If no domain concepts or processes are present, return {"entries":[]}.',
 	].join("\n");
 }

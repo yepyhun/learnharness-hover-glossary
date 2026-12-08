@@ -9,7 +9,13 @@
  * - Viewport clamped with 8px margin and trigger-aligned transform-origin.
  */
 import type { PluginInlineDecoratorEvent } from "learnharness-plugin-api";
-import { MOST_LOOKED_UP_THRESHOLD, type GlossaryIndexItem } from "./types.ts";
+import {
+	DEFAULT_GLOSSARY_LABELS,
+	MOST_LOOKED_UP_THRESHOLD,
+	formatGlossaryLabel,
+	type GlossaryIndexItem,
+	type GlossaryUiLabels,
+} from "./types.ts";
 
 export const TOOLTIP_COLD_DELAY_MS = 180;
 export const TOOLTIP_WARM_WINDOW_MS = 400;
@@ -22,7 +28,9 @@ const TRIGGER_GAP_PX = 6;
 export interface TooltipControllerDeps {
 	getEntry(slug: string): GlossaryIndexItem | undefined;
 	onMute(slug: string): void | Promise<void>;
-	onOpenDetails(slug: string, trigger: PluginInlineDecoratorEvent): void;
+	onAskInSideChat?: (slug: string, trigger: PluginInlineDecoratorEvent) => void;
+	canAskInSideChat?: () => boolean;
+	getLabels?: () => Readonly<GlossaryUiLabels>;
 	onSustainedHover(slug: string): void;
 	now?: () => number;
 	isFinePointer?: () => boolean;
@@ -267,6 +275,7 @@ export class GlossaryTooltipController {
 		entry: GlossaryIndexItem,
 		trigger: PluginInlineDecoratorEvent,
 	): void {
+		const labels = this.deps.getLabels?.() ?? DEFAULT_GLOSSARY_LABELS;
 		el.textContent = "";
 
 		const header = document.createElement("div");
@@ -279,7 +288,7 @@ export class GlossaryTooltipController {
 
 		const kindBadge = document.createElement("span");
 		kindBadge.className = "cg-badge";
-		kindBadge.textContent = entry.kind === "process" ? "Process" : "Concept";
+		kindBadge.textContent = entry.kind === "process" ? labels.process : labels.concept;
 		header.appendChild(kindBadge);
 
 		el.appendChild(header);
@@ -295,7 +304,7 @@ export class GlossaryTooltipController {
 		if (entry.lookupCount >= MOST_LOOKED_UP_THRESHOLD) {
 			const lookupBadge = document.createElement("span");
 			lookupBadge.className = "cg-badge cg-badge--lookup";
-			lookupBadge.textContent = `Looked up ${entry.lookupCount}\u00d7`;
+			lookupBadge.textContent = formatGlossaryLabel(labels, "lookedUpCount", { count: entry.lookupCount });
 			footer.appendChild(lookupBadge);
 		} else {
 			const spacer = document.createElement("span");
@@ -305,23 +314,25 @@ export class GlossaryTooltipController {
 		const actions = document.createElement("div");
 		actions.className = "cg-tooltip-actions";
 
-		const detailsBtn = document.createElement("button");
-		detailsBtn.type = "button";
-		detailsBtn.className = "cg-btn cg-btn--xs";
-		detailsBtn.setAttribute("data-action", "details");
-		detailsBtn.textContent = "Details";
-		detailsBtn.addEventListener("click", (ev) => {
-			ev.stopPropagation();
-			this.closeImmediate();
-			this.deps.onOpenDetails(entry.slug, trigger);
-		});
-		actions.appendChild(detailsBtn);
+		if (this.deps.onAskInSideChat && this.deps.canAskInSideChat?.() !== false) {
+			const askBtn = document.createElement("button");
+			askBtn.type = "button";
+			askBtn.className = "cg-btn cg-btn--xs";
+			askBtn.setAttribute("data-action", "ask-side-chat");
+			askBtn.textContent = labels.askAboutIt;
+			askBtn.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				this.closeImmediate();
+				this.deps.onAskInSideChat?.(entry.slug, trigger);
+			});
+			actions.appendChild(askBtn);
+		}
 
 		const muteBtn = document.createElement("button");
 		muteBtn.type = "button";
 		muteBtn.className = "cg-btn cg-btn--xs";
 		muteBtn.setAttribute("data-action", "mute");
-		muteBtn.textContent = "Mute";
+		muteBtn.textContent = labels.mute;
 		muteBtn.addEventListener("click", (ev) => {
 			ev.stopPropagation();
 			this.closeImmediate();
@@ -343,9 +354,9 @@ export class GlossaryTooltipController {
 
 		const tipRect = typeof el.getBoundingClientRect === "function"
 			? el.getBoundingClientRect()
-			: { width: 280, height: 110, left: 0, top: 0, right: 280, bottom: 110 };
+			: { width: 320, height: 110, left: 0, top: 0, right: 320, bottom: 110 };
 
-		const tipWidth = tipRect.width > 0 ? tipRect.width : Math.min(288, vw - VIEWPORT_MARGIN_PX * 2);
+		const tipWidth = tipRect.width > 0 ? tipRect.width : Math.min(320, vw - VIEWPORT_MARGIN_PX * 2);
 		const tipHeight = tipRect.height > 0 ? tipRect.height : 110;
 
 		const spaceBelow = vh - triggerRect.bottom - VIEWPORT_MARGIN_PX;
