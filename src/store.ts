@@ -41,6 +41,7 @@ import {
 	type GlossaryRecordLookupResult,
 	type GlossarySource,
 	type GlossaryStoreData,
+	type GlossarySummaryOrigin,
 	type GlossaryUpsertInput,
 	type GlossaryWatermarks,
 } from "./types.ts";
@@ -50,6 +51,13 @@ const BACKUP_FILENAME = "glossary.json.bak";
 const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const RENAME_MAX_ATTEMPTS = 3;
 const MAX_JSON_DEPTH = 24;
+const VALID_SUMMARY_ORIGINS: ReadonlySet<string> = new Set(["seed", "llm", "user"]);
+
+function normalizeSummaryOrigin(raw: unknown): GlossarySummaryOrigin | undefined {
+	return typeof raw === "string" && VALID_SUMMARY_ORIGINS.has(raw)
+		? (raw as GlossarySummaryOrigin)
+		: undefined;
+}
 
 function sleepSync(delayMs: number): void {
 	if (delayMs <= 0) return;
@@ -251,10 +259,19 @@ function normalizePersistedEntry(rawSlug: string, raw: unknown): GlossaryEntry |
 		? raw.updatedAt
 		: createdAt;
 	const kind: GlossaryKind = raw.kind === "process" ? "process" : "concept";
-	const quickSummary = clampText(raw.quickSummary, MAX_QUICK_SUMMARY_LEN);
+	const rawSummary = raw.quickSummary.replace(/\s+/g, " ").trim();
+	const quickSummary = clampText(rawSummary, MAX_QUICK_SUMMARY_LEN);
+	const summaryOrigin = normalizeSummaryOrigin(raw.summaryOrigin);
 	const aliases = normalizeAliases(raw.aliases, term);
 	const processSteps = normalizeProcessSteps(raw.processSteps ?? raw.steps);
 	const detailsByCourse = normalizeCourseDetails(raw.detailsByCourse, updatedAt);
+	if (rawSummary.length > MAX_QUICK_SUMMARY_LEN && detailsByCourse.length === 0) {
+		detailsByCourse.push({
+			courseTag: "General",
+			markdown: clampMarkdown(rawSummary, MAX_DETAIL_MARKDOWN_LEN),
+			updatedAt,
+		});
+	}
 	const sources = normalizeSources(raw.sources, updatedAt);
 	const muted = raw.muted === true;
 	const rawCount = raw.lookupCount;
@@ -274,6 +291,7 @@ function normalizePersistedEntry(rawSlug: string, raw: unknown): GlossaryEntry |
 		aliases,
 		...(typeof raw.strictCase === "boolean" ? { strictCase: raw.strictCase } : {}),
 		quickSummary,
+		...(summaryOrigin ? { summaryOrigin } : {}),
 		...(processSteps ? { processSteps } : {}),
 		detailsByCourse,
 		sources,
@@ -527,6 +545,13 @@ export class GlossaryStore {
 			if (typeof input.quickSummary !== "string" || !input.quickSummary.trim()) {
 				throw new Error("quickSummary must be a non-empty string");
 			}
+			if (
+				input.summaryOrigin !== undefined &&
+				normalizeSummaryOrigin(input.summaryOrigin) === undefined
+			) {
+				throw new Error('summaryOrigin must be "seed", "llm", or "user"');
+			}
+			const incomingOrigin: GlossarySummaryOrigin = input.summaryOrigin ?? "user";
 
 			let slug: string;
 			if (input.slug !== undefined) {
@@ -608,16 +633,30 @@ export class GlossaryStore {
 			}
 			const sources = normalizeSources(combinedSources, nowIso);
 
+			const protectedByOrigin = Boolean(
+				existing?.quickSummary &&
+				(
+					(existing.summaryOrigin === "user" && incomingOrigin !== "user") ||
+					(incomingOrigin === "seed" && existing.summaryOrigin !== "seed")
+				),
+			);
+			const canUpgradeSeeded = existing?.summaryOrigin === "seed" && incomingOrigin !== "seed";
+			const keepExistingSummary = Boolean(
+				existing?.quickSummary &&
+				(protectedByOrigin || (input.preserveExistingSummary && !canUpgradeSeeded)),
+			);
+			const nextSummaryOrigin: GlossarySummaryOrigin | undefined = keepExistingSummary
+				? existing?.summaryOrigin
+				: incomingOrigin;
+
 			const entry: GlossaryEntry = {
 				slug,
-				term: existing && input.preserveExistingSummary ? existing.term : rawTermTrimmed,
+				term: existing && keepExistingSummary ? existing.term : rawTermTrimmed,
 				kind,
 				aliases: mergedAliases,
 				...(strictCase !== undefined ? { strictCase } : {}),
-				quickSummary:
-					existing && input.preserveExistingSummary && existing.quickSummary
-						? existing.quickSummary
-						: quickSummary,
+				quickSummary: keepExistingSummary ? existing!.quickSummary : quickSummary,
+				...(nextSummaryOrigin ? { summaryOrigin: nextSummaryOrigin } : {}),
 				...(processSteps ? { processSteps } : {}),
 				detailsByCourse,
 				sources,

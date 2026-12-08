@@ -503,7 +503,7 @@ function renderEditForm(
 	kindWrap.appendChild(kindSelect);
 	form.appendChild(kindWrap);
 
-	// Quick summary with live N/220 tabular counter
+	// Quick summary with live N/120 tabular counter
 	const summaryWrap = document.createElement("div");
 	summaryWrap.className = "cg-field";
 	const summaryLabel = document.createElement("label");
@@ -518,6 +518,7 @@ function renderEditForm(
 	summaryInput.className = "cg-textarea";
 	summaryInput.name = "quickSummary";
 	summaryInput.maxLength = MAX_QUICK_SUMMARY_LEN;
+	summaryInput.placeholder = `Instant plain-language hover cue (max ${MAX_QUICK_SUMMARY_LEN} chars)`;
 	summaryInput.value = existing?.quickSummary ?? "";
 	const updateCounter = () => {
 		summaryCounter.textContent = `${summaryInput.value.length}/${MAX_QUICK_SUMMARY_LEN}`;
@@ -613,6 +614,7 @@ function renderEditForm(
 			term,
 			kind: kindSelect.value as GlossaryKind,
 			quickSummary,
+			summaryOrigin: "user",
 			aliases,
 			processSteps,
 			...(detail

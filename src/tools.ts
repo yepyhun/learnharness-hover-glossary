@@ -14,6 +14,7 @@ import {
 	MAX_PROCESS_STEPS,
 	MAX_QUICK_SUMMARY_LEN,
 	MAX_TERM_LEN,
+	clampMarkdown,
 	extractCourseTags,
 	foldText,
 	isForbiddenKey,
@@ -29,7 +30,7 @@ const UPSERT_SCHEMA = {
 	properties: {
 		term: {
 			type: "string",
-			description: "Canonical term or process name (max 120 chars).",
+			description: `Single atomic canonical term or process name (one entry per distinct concept, sub-phase, or variant; max ${MAX_TERM_LEN} chars).`,
 		},
 		kind: {
 			type: "string",
@@ -38,12 +39,12 @@ const UPSERT_SCHEMA = {
 		},
 		quickSummary: {
 			type: "string",
-			description: "Concise hover definition (<= 220 chars).",
+			description: `Instant plain-language hover cue ('oh yeah, that's what this is', <= ${MAX_QUICK_SUMMARY_LEN} chars). Put exact mechanisms, numbers, and nuances in detail or processSteps.`,
 		},
 		aliases: {
 			type: "array",
 			items: { type: "string" },
-			description: "Optional alternative names or abbreviations (max 16).",
+			description: `Optional true synonyms, abbreviations, or alternate spellings of this exact concept only (max ${MAX_ALIASES}).`,
 		},
 		strictCase: {
 			type: "boolean",
@@ -52,11 +53,11 @@ const UPSERT_SCHEMA = {
 		processSteps: {
 			type: "array",
 			items: { type: "string" },
-			description: "Ordered steps when kind is process (max 12).",
+			description: `Ordered steps when kind is process (max ${MAX_PROCESS_STEPS}).`,
 		},
 		detail: {
 			type: "string",
-			description: "Optional richer Markdown note for this course/session (<= 2000 chars).",
+			description: `Optional richer Markdown note with exact definitions, mechanisms, quantitative details, and course nuances (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
 		},
 		courseTag: {
 			type: "string",
@@ -189,14 +190,26 @@ export function createGlossaryTools(
 						.slice(0, MAX_PROCESS_STEPS)
 				: undefined;
 
+			const rawSummary = params.quickSummary.replace(/\s+/g, " ").trim();
+			const explicitDetail =
+				typeof params.detail === "string" && params.detail.trim()
+					? clampMarkdown(params.detail, MAX_DETAIL_MARKDOWN_LEN)
+					: undefined;
+			const detail =
+				explicitDetail ??
+				(rawSummary.length > MAX_QUICK_SUMMARY_LEN
+					? clampMarkdown(rawSummary, MAX_DETAIL_MARKDOWN_LEN)
+					: undefined);
+
 			const res = await deps.store.upsert({
 				term,
 				kind: params.kind as GlossaryKind | undefined,
-				quickSummary: params.quickSummary.slice(0, MAX_QUICK_SUMMARY_LEN * 2),
+				quickSummary: rawSummary,
+				summaryOrigin: "llm",
 				aliases,
 				strictCase: params.strictCase as boolean | undefined,
 				processSteps,
-				detail: typeof params.detail === "string" ? params.detail.slice(0, MAX_DETAIL_MARKDOWN_LEN) : undefined,
+				detail,
 				courseTag: typeof params.courseTag === "string" ? params.courseTag : undefined,
 				source: {
 					chatId: context.chatId,

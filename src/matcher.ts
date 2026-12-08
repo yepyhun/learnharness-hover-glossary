@@ -30,6 +30,7 @@ interface RawToken {
 interface StrictTrieNode {
 	children: Map<string, StrictTrieNode>;
 	slug?: string;
+	isCanonical?: boolean;
 }
 
 interface PrefixBucketEntry {
@@ -46,6 +47,7 @@ interface FoldedLookup {
 
 interface FoldedTrieNode {
 	slug?: string;
+	isCanonical?: boolean;
 	spaceNext?: FoldedLookup;
 	hyphenNext?: FoldedLookup;
 	slashNext?: FoldedLookup;
@@ -56,6 +58,7 @@ interface MatchCandidate {
 	end: number;
 	key: string;
 	tailSum: number;
+	isCanonical: boolean;
 	isStrict: boolean;
 }
 
@@ -216,7 +219,7 @@ function insertFoldedLookupToken(lookup: FoldedLookup, foldedToken: string): Fol
 	return node;
 }
 
-function insertStrictTerm(root: StrictTrieNode, term: string, slug: string): void {
+function insertStrictTerm(root: StrictTrieNode, term: string, slug: string, isCanonical: boolean): void {
 	let node = root;
 	for (let i = 0; i < term.length; i++) {
 		const ch = term[i]!;
@@ -229,10 +232,11 @@ function insertStrictTerm(root: StrictTrieNode, term: string, slug: string): voi
 	}
 	if (!node.slug) {
 		node.slug = slug;
+		node.isCanonical = isCanonical;
 	}
 }
 
-function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string): void {
+function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string, isCanonical: boolean): void {
 	const tokens = tokenizeRaw(rawTerm);
 	if (tokens.length === 0) return;
 	// Reject terms with unsupported internal punctuation separators (e.g. "foo. bar").
@@ -260,6 +264,7 @@ function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: strin
 	}
 	if (node && !node.slug) {
 		node.slug = slug;
+		node.isCanonical = isCanonical;
 	}
 }
 
@@ -306,31 +311,43 @@ export class GlossaryMatcher {
 		let strictCount = 0;
 		let foldedCount = 0;
 
-		for (const entry of entries) {
-			if (entry.muted) continue;
-			const slug = entry.slug;
-			if (!slug) continue;
+		const activeEntries = entries
+			.filter((entry) => !entry.muted && Boolean(entry.slug))
+			.sort((a, b) => a.slug.localeCompare(b.slug));
 
-			const surfaceForms: string[] = [];
-			if (entry.term && entry.term.trim()) {
-				surfaceForms.push(entry.term.trim());
+		const indexSurface = (
+			surface: string,
+			slug: string,
+			strictCase: boolean | undefined,
+			isCanonical: boolean,
+		) => {
+			if (surface.length < 2) return;
+			if (isStrictCodeTerm(surface, strictCase)) {
+				insertStrictTerm(this.strictRoot, surface, slug, isCanonical);
+				strictCount++;
+			} else {
+				insertFoldedTerm(this.foldedRoot, surface, slug, isCanonical);
+				foldedCount++;
 			}
-			if (entry.aliases) {
-				for (const alias of entry.aliases) {
-					if (typeof alias === "string" && alias.trim()) {
-						surfaceForms.push(alias.trim());
+		};
+
+		// Pass 1: canonical terms claim Trie slots first so aliases never hijack them.
+		for (const entry of activeEntries) {
+			const canonical = entry.term?.trim();
+			if (canonical) {
+				indexSurface(canonical, entry.slug, entry.strictCase, true);
+			}
+		}
+
+		// Pass 2: aliases only claim unoccupied Trie slots.
+		for (const entry of activeEntries) {
+			if (!entry.aliases) continue;
+			for (const alias of entry.aliases) {
+				if (typeof alias === "string") {
+					const trimmed = alias.trim();
+					if (trimmed) {
+						indexSurface(trimmed, entry.slug, entry.strictCase, false);
 					}
-				}
-			}
-
-			for (const surface of surfaceForms) {
-				if (surface.length < 2) continue;
-				if (isStrictCodeTerm(surface, entry.strictCase)) {
-					insertStrictTerm(this.strictRoot, surface, slug);
-					strictCount++;
-				} else {
-					insertFoldedTerm(this.foldedRoot, surface, slug);
-					foldedCount++;
 				}
 			}
 		}
@@ -353,11 +370,12 @@ export class GlossaryMatcher {
 
 		if (candidates.length === 0) return [];
 
-		// Global longest-match-first: charLen DESC, tailSum ASC, strict > folded, start ASC.
+		// Global longest-match-first: charLen DESC, tailSum ASC, canonical > alias, strict > folded, start ASC.
 		candidates.sort((a, b) => {
 			const lenDiff = (b.end - b.start) - (a.end - a.start);
 			if (lenDiff !== 0) return lenDiff;
 			if (a.tailSum !== b.tailSum) return a.tailSum - b.tailSum;
+			if (a.isCanonical !== b.isCanonical) return a.isCanonical ? -1 : 1;
 			if (a.isStrict !== b.isStrict) return a.isStrict ? -1 : 1;
 			if (a.start !== b.start) return a.start - b.start;
 			return a.key.localeCompare(b.key);
@@ -394,6 +412,7 @@ export class GlossaryMatcher {
 						end: j,
 						key: node.slug,
 						tailSum: 0,
+						isCanonical: node.isCanonical === true,
 						isStrict: true,
 					});
 				}
@@ -435,6 +454,7 @@ export class GlossaryMatcher {
 					end: tok.end,
 					key: exactNode.slug,
 					tailSum: tailSoFar,
+					isCanonical: exactNode.isCanonical === true,
 					isStrict: false,
 				});
 			}
@@ -461,6 +481,7 @@ export class GlossaryMatcher {
 							end: tok.end,
 							key: item.node.slug,
 							tailSum: nextTailSum,
+							isCanonical: item.node.isCanonical === true,
 							isStrict: false,
 						});
 					}

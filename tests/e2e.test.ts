@@ -20,7 +20,7 @@ import type {
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
 import { activate as activateFrontend } from "../src/main.ts";
-import { LOOKUP_COOLDOWN_MS, type GlossaryEntry } from "../src/types.ts";
+import { LOOKUP_COOLDOWN_MS, MAX_QUICK_SUMMARY_LEN, type GlossaryEntry } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-e2e-test-"));
@@ -420,5 +420,446 @@ test("Built dist/ artifacts: 0 external runtime deps, runnable backend.cjs, and 
 		assert.equal(fs.existsSync(path.join(pluginsDir, "concept-glossary", "dist", "main.js")), true);
 		assert.equal(fs.existsSync(path.join(pluginsDir, "concept-glossary", "dist", "backend.cjs")), true);
 		assert.equal(fs.existsSync(path.join(pluginsDir, "concept-glossary", "dist", "styles.css")), true);
+	});
+});
+
+test("E2E Canary: Stage-1 atomic gate + clean lead -> LLM seed upgrade -> user protection -> zero alias hijacking across restart", async () => {
+	await withTempDir(async (dataDir) => {
+		await withDom(async () => {
+			let clock = Date.parse("2026-09-01T10:00:00.000Z");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const serverEventListeners = new Set<(e: ServerEvent) => void>();
+			const pluginNotifListeners = new Set<(e: PluginNotification) => void>();
+			const registeredTools: PluginTools[] = [];
+			let offlineMode = false;
+
+			const lysoStatement =
+				"Acidic organelle at pH 4.8 digesting waste, e.g. \u00e1b\u00e9c\u00e9 cargo. Contains over 50 hydrolytic enzymes delivered via mannose-6-phosphate receptors from the trans-Golgi network across cellular recycling pathways.";
+			const anaphaseAStatement =
+				"Sister chromatids pull apart toward opposite spindle poles. Kinetochore microtubules shorten by depolymerization at both ends during early chromosomal separation in eukaryotic mitosis.";
+			const anaphaseBStatement =
+				"Spindle poles move farther apart to elongate the dividing cell. Polar microtubules slide past each other via kinesin-5 motors while astral microtubules pull toward the cell cortex.";
+			const vSnareStatement =
+				"Vesicle-side docking protein that zippers with partner t-SNARE. Drives membrane bilayer fusion once Rab tethering factors bring transport vesicles into close contact with target organelles.";
+			const runOnStatement =
+				"A long continuous academic proposition describing multiple coupled transport pathways without any complete sentence or semicolon boundary inside the first one hundred twenty characters so Stage 1 skips it cleanly";
+
+			assert.ok(lysoStatement.length > 200);
+			assert.ok(anaphaseAStatement.length > 160);
+			assert.ok(anaphaseBStatement.length > 160);
+			assert.ok(vSnareStatement.length > 160);
+
+			const session: ChatRecord = {
+				id: "chat-canary",
+				title: "Cell Division & Sorting",
+				createdAt: "2026-09-01T09:50:00.000Z",
+				updatedAt: "2026-09-01T10:00:00.000Z",
+				tree: {
+					version: 1,
+					nodes: [{ id: "p1", title: "Anaphase & Sorting", summary: "Anaphase A/B, Rb/E2F, Lysosome, v-SNARE" }],
+					edges: [],
+				},
+				messages: [
+					{ id: "m0", role: "user", content: "Explain Anaphase A, Anaphase B, Rb, E2F, and Lysosome." },
+					{
+						id: "m1",
+						role: "assistant",
+						content: [{ type: "text", text: "Anaphase splits into Anaphase A and Anaphase B; E2F is freed from Rb." }],
+					},
+				],
+				sideChats: [],
+			};
+
+			const onlineCatalog: ModelCatalogResponse = {
+				models: [
+					{
+						id: "mini-reason",
+						name: "Mini Reason",
+						provider: "openai",
+						reasoning: true,
+						input: ["text"],
+						supportedLevels: ["off", "low", "medium", "high"],
+						cost: null,
+						contextWindow: 128000,
+						maxTokens: 4096,
+					},
+				],
+				defaults: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" },
+				slots: { cheap: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" } },
+				providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
+			};
+			const offlineCatalog: ModelCatalogResponse = {
+				...onlineCatalog,
+				providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: false }],
+			};
+
+			let llmCall = 0;
+			const makeBackendCtx = (signal: AbortSignal): PluginBackendContext => ({
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.0.0",
+					minAppVersion: "0.8.0",
+				},
+				directory: path.resolve("dist"),
+				dataDirectory: dataDir,
+				signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [
+						{ id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt },
+					],
+					getSession: (id) => (id === session.id ? session : null),
+					graph: () => ({
+						nodes: [
+							// Bundled / dirty nodes that MUST be rejected by Stage-1 atomic gate
+							{
+								id: "bad-1",
+								name: "Anaphase A and Anaphase B",
+								statement: "Comparison of sister chromatid pulling and pole elongation.",
+								aliases: ["Anaphase A", "Anaphase B"],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "bad-2",
+								name: "v-SNARE and t-SNARE",
+								statement: "Complementary fusion proteins on vesicles and target membranes.",
+								aliases: ["v-SNARE", "t-SNARE"],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "bad-3",
+								name: "Securin\u2013separase\u2013cohesin pathway",
+								statement: "Pathway triggering sister chromatid separation.",
+								aliases: ["securin", "separase", "cohesin"],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "bad-4",
+								name: "- COPI",
+								statement: "Dangling hyphen should never seed.",
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "bad-5",
+								name: "COPI\nCOPII",
+								statement: "Multiline name should never seed.",
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "bad-6",
+								name: "RunOnConcept",
+								statement: runOnStatement,
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							// Atomic clean-lead nodes that MUST be seeded cleanly with full detail offload
+							{
+								id: "ok-1",
+								name: "Lysosome",
+								statement: lysoStatement,
+								aliases: ["Long non-atomic phrase", "alpha", "beta"],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [{ chatId: "chat-canary", messageId: "m0" }],
+							},
+							{
+								id: "ok-2",
+								name: "Anaphase A",
+								statement: anaphaseAStatement,
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "ok-3",
+								name: "Anaphase B",
+								statement: anaphaseBStatement,
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+							{
+								id: "ok-4",
+								name: "v-SNARE",
+								statement: vSnareStatement,
+								aliases: [],
+								createdAt: "2026-09-01T09:00:00.000Z",
+								provenance: [],
+							},
+						],
+					}),
+				},
+				inference: {
+					catalog: async () => (offlineMode ? offlineCatalog : onlineCatalog),
+					complete: async (): Promise<AssistantMessage> => {
+						llmCall++;
+						if (llmCall === 1) {
+							return {
+								role: "assistant",
+								stopReason: "stop",
+								content: [
+									{
+										type: "text",
+										text: JSON.stringify({
+											entries: [
+												{
+													term: "Lysosome",
+													kind: "concept",
+													quickSummary: "Cell recycling bag filled with acid enzymes that break down waste.",
+												},
+												{
+													term: "Anaphase",
+													kind: "process",
+													aliases: ["Anaphase A", "Anaphase B"],
+													quickSummary: "Mitosis step where sister chromatids separate to opposite poles.",
+												},
+												{
+													term: "Rb",
+													kind: "concept",
+													aliases: ["E2F"],
+													strictCase: true,
+													quickSummary: "Brake protein that holds E2F off until the cell commits to divide.",
+												},
+												{
+													term: "E2F",
+													kind: "concept",
+													strictCase: false,
+													quickSummary: "Switch protein that turns on DNA-copying genes for S phase.",
+												},
+											],
+										}),
+									},
+								],
+							};
+						}
+						// Subsequent delta calls try to overwrite Lysosome
+						return {
+							role: "assistant",
+							stopReason: "stop",
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({
+										entries: [
+											{
+												term: "Lysosome",
+												kind: "concept",
+												quickSummary: "Background LLM attempt that must never overwrite user cue.",
+											},
+										],
+									}),
+								},
+							],
+						};
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: (contrib) => {
+					registeredTools.push(contrib);
+					return () => undefined;
+				},
+				handle: (name, handler) => {
+					rpcHandlers.set(name, handler);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: (listener) => {
+						serverEventListeners.add(listener);
+						return () => serverEventListeners.delete(listener);
+					},
+					emit: (topic, data) => {
+						for (const l of pluginNotifListeners) {
+							l({ pluginId: "concept-glossary", topic, data });
+						}
+					},
+				},
+			});
+
+			const callRpc = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+				const h = rpcHandlers.get(op);
+				if (!h) throw new Error(`Missing RPC handler: ${op}`);
+				return (await h(input)) as T;
+			};
+
+			// 1. Activate backend -> verify Stage-1 atomic seeding & zero truncation gore
+			const backendCtrl1 = new AbortController();
+			const disposeBackend1 = await activateBackend(makeBackendCtx(backendCtrl1.signal), {
+				debounceMs: 15,
+				now: () => clock,
+			});
+
+			const seededIndex = await callRpc<{ entries: Array<{ slug: string; quickSummary: string }> }>("glossary.index");
+			assert.deepEqual(
+				seededIndex.entries.map((e) => e.slug).sort(),
+				["anaphase-a", "anaphase-b", "lysosome", "v-snare"],
+				"bundled, dangling-hyphen, multiline, and run-on graph nodes must be rejected",
+			);
+
+			for (const slug of ["anaphase-a", "anaphase-b", "lysosome", "v-snare"]) {
+				const entry = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug })).entry;
+				assert.ok(entry.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+				assert.equal(entry.quickSummary.includes("\u2026"), false, `${slug} lead must not have ellipsis chop`);
+				assert.equal(entry.summaryOrigin, "seed");
+				assert.equal(entry.detailsByCourse.length, 1);
+				assert.equal(entry.detailsByCourse[0]!.courseTag, "Knowledge Graph");
+			}
+			const seededLyso = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: "lysosome" })).entry;
+			assert.equal(seededLyso.quickSummary, "Acidic organelle at pH 4.8 digesting waste, e.g. \u00e1b\u00e9c\u00e9 cargo.");
+			assert.deepEqual(seededLyso.aliases, [], "W-3 raw >2 alias keyword bag must be dropped");
+			assert.equal(seededLyso.detailsByCourse[0]!.markdown, lysoStatement);
+
+			// 2. Stage 2/3 LLM upgrades Stage-1 "seed" Lysosome -> "llm"
+			for (const l of serverEventListeners) l({ type: "turn-settled", chatId: "chat-canary" });
+			await new Promise((r) => setTimeout(r, 80));
+
+			const llmLyso = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: "lysosome" })).entry;
+			assert.equal(llmLyso.quickSummary, "Cell recycling bag filled with acid enzymes that break down waste.");
+			assert.equal(llmLyso.summaryOrigin, "llm");
+
+			// 3. Invalid summaryOrigin rejected fail-closed at RPC boundary; valid user edit locks summary
+			await assert.rejects(
+				() =>
+					callRpc("glossary.upsert", {
+						term: "Lysosome",
+						quickSummary: "Bad origin.",
+						summaryOrigin: "admin",
+					}),
+				/summaryOrigin must be "seed", "llm", or "user"/,
+			);
+
+			await callRpc("glossary.upsert", {
+				slug: "lysosome",
+				term: "Lysosome",
+				quickSummary: "My personal recycling-bin cue for cellular waste.",
+				summaryOrigin: "user",
+			});
+
+			// 4. Subsequent Stage-3 delta LLM + glossary_upsert tool + offline captureSelection ALL preserve user summary!
+			session.sideChats!.push({
+				id: "side-lyso",
+				anchor: { messageId: "m1", partId: "m1-t0", blockIndex: 0, blockText: "Anaphase" },
+				open: true,
+				createdAt: "2026-09-01T10:02:00.000Z",
+				messages: [
+					{ id: "sq1", role: "user", text: "Remind me what Lysosome does?", at: "2026-09-01T10:02:00.000Z" },
+					{ id: "sq2", role: "assistant", text: "Lysosome degrades macromolecules.", at: "2026-09-01T10:02:05.000Z" },
+				],
+			});
+			for (const l of serverEventListeners) l({ type: "side-chats-changed", chatId: "chat-canary" });
+			await new Promise((r) => setTimeout(r, 80));
+
+			const turnTools = registeredTools[0]!.create({ chatId: "chat-canary", agent: "teacher" });
+			const upsertTool = turnTools.find((t) => t.name === "glossary_upsert")!;
+			await upsertTool.execute("tc-canary", {
+				term: "Lysosome",
+				quickSummary: "Tool LLM attempt that must never overwrite user summary.",
+				courseTag: "Cell Biology",
+				detail: "Activated by V-ATPase proton pumps.",
+			});
+
+			offlineMode = true;
+			await callRpc("glossary.captureSelection", {
+				text: "Lysosome",
+				chatId: "chat-canary",
+			});
+
+			const protectedLyso = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: "lysosome" })).entry;
+			assert.equal(protectedLyso.quickSummary, "My personal recycling-bin cue for cellular waste.");
+			assert.equal(protectedLyso.summaryOrigin, "user");
+			assert.ok(
+				protectedLyso.detailsByCourse.some((d) => d.courseTag === "Cell Biology"),
+				"non-summary details from tool must still merge while user quickSummary stays protected",
+			);
+
+			// 5. Full restart from disk + live frontend inline decorator -> zero alias hijacking!
+			disposeBackend1();
+			rpcHandlers.clear();
+			serverEventListeners.clear();
+			registeredTools.length = 0;
+
+			const backendCtrl2 = new AbortController();
+			const disposeBackend2 = await activateBackend(makeBackendCtx(backendCtrl2.signal), {
+				debounceMs: 15,
+				now: () => clock,
+			});
+
+			const reloadedLyso = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: "lysosome" })).entry;
+			assert.equal(reloadedLyso.quickSummary, "My personal recycling-bin cue for cellular waste.");
+			assert.equal(reloadedLyso.summaryOrigin, "user");
+
+			const frontendCtrl = new AbortController();
+			const decorators: PluginInlineDecorator[] = [];
+			const frontendCtx: PluginFrontendContext = {
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.0.0",
+					minAppVersion: "0.8.0",
+				},
+				signal: frontendCtrl.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerInlineDecorator: (d) => {
+					decorators.push(d);
+					return () => undefined;
+				},
+				refreshInlineDecorators: () => undefined,
+				registerSelectionAction: () => () => undefined,
+				ui: {
+					mountMarkdown: () => ({ update: () => undefined, dispose: () => undefined }),
+					openSurface: () => ({ update: () => undefined, dispose: () => undefined }),
+				},
+				call: callRpc,
+				onNotification: (listener) => {
+					pluginNotifListeners.add(listener);
+					return () => pluginNotifListeners.delete(listener);
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/chat-canary",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+					openSideChat: () => true,
+				},
+			};
+
+			const disposeFrontend = await activateFrontend(frontendCtx, { now: () => clock });
+			const dec = decorators[0]!;
+			const prose =
+				"Anaphase splits into Anaphase A and Anaphase B as E2F leaves Rb while v-SNARE fuses near Lysosome.";
+			const spans = dec.match(prose, { scope: "teaching:settled" }).map((r) => ({
+				key: r.key,
+				text: prose.slice(r.start, r.end),
+			}));
+			assert.deepEqual(spans, [
+				{ key: "anaphase", text: "Anaphase" },
+				{ key: "anaphase-a", text: "Anaphase A" },
+				{ key: "anaphase-b", text: "Anaphase B" },
+				{ key: "e2f", text: "E2F" },
+				{ key: "rb", text: "Rb" },
+				{ key: "v-snare", text: "v-SNARE" },
+				{ key: "lysosome", text: "Lysosome" },
+			]);
+
+			disposeFrontend();
+			disposeBackend2();
+		});
 	});
 });

@@ -9,7 +9,7 @@ import {
 	createGlossaryTools,
 } from "../src/tools.ts";
 import * as toolsModule from "../src/tools.ts";
-import { LOOKUP_COOLDOWN_MS } from "../src/types.ts";
+import { LOOKUP_COOLDOWN_MS, MAX_QUICK_SUMMARY_LEN } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-tools-test-"));
@@ -147,5 +147,130 @@ test("tools reject invalid inputs, prototype keys, unknown slugs, and aborted si
 			() => upsert.execute("t8", { term: "ATP", quickSummary: "Energy" }, abortCtrl.signal),
 			/aborted/i,
 		);
+	});
+});
+
+test("B-1 & B-2: glossary_upsert schema uses <= 120, offloads overflow quickSummary to detail, tags llm, protects user", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		const tools = createGlossaryTools(
+			{ store, onMutate: () => undefined },
+			{ chatId: "chat-parity", agent: "teacher" },
+		);
+		const upsert = tools.find((t) => t.name === "glossary_upsert")!;
+
+		// Schema reflects <= 120 and never mentions 220
+		const props = upsert.parameters.properties as Record<string, { description?: string }>;
+		assert.ok(props.quickSummary?.description?.includes(`${MAX_QUICK_SUMMARY_LEN}`));
+		assert.equal(props.quickSummary?.description?.includes("220"), false);
+
+		// Overflow quickSummary > 120 with absent or blank detail offloads full text to detail
+		const longSummary =
+			"Detailed tool summary exceeding one hundred twenty characters so the full explanation is preserved inside course notes while quickSummary clamps cleanly.";
+		assert.ok(longSummary.length > MAX_QUICK_SUMMARY_LEN);
+
+		await upsert.execute("ov-1", {
+			term: "Sec61",
+			quickSummary: longSummary,
+			courseTag: "Cell Biology",
+		});
+		const sec61 = store.get("sec61")!;
+		assert.ok(sec61.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(sec61.summaryOrigin, "llm");
+		assert.equal(sec61.detailsByCourse.length, 1);
+		assert.equal(sec61.detailsByCourse[0]!.markdown, longSummary);
+
+		await upsert.execute("ov-2", {
+			term: "Sec62",
+			quickSummary: longSummary,
+			detail: "   ",
+		});
+		const sec62 = store.get("sec62")!;
+		assert.equal(sec62.detailsByCourse.length, 1);
+		assert.equal(sec62.detailsByCourse[0]!.markdown, longSummary);
+
+		// Explicit detail is NOT overwritten by overflow quickSummary
+		await upsert.execute("ov-3", {
+			term: "Sec63",
+			quickSummary: longSummary,
+			detail: "Explicit structured detail.",
+		});
+		const sec63 = store.get("sec63")!;
+		assert.ok(sec63.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(sec63.detailsByCourse.length, 1);
+		assert.equal(sec63.detailsByCourse[0]!.markdown, "Explicit structured detail.");
+
+		// B-1: glossary_upsert ("llm", no preserveExistingSummary) MUST NEVER overwrite an existing "user" summary
+		await store.upsert({
+			term: "KDEL",
+			quickSummary: "User flash cue for ER return tag.",
+			summaryOrigin: "user",
+		});
+		await upsert.execute("ov-4", {
+			term: "KDEL",
+			quickSummary: "LLM replacement attempt.",
+			detail: "Recognized by KDEL receptor in cis-Golgi.",
+			courseTag: "Cell Biology",
+		});
+		const kdel = store.get("kdel")!;
+		assert.equal(kdel.quickSummary, "User flash cue for ER return tag.");
+		assert.equal(kdel.summaryOrigin, "user");
+		assert.equal(kdel.detailsByCourse.length, 1);
+
+		// Seeded entry IS upgraded by glossary_upsert
+		await store.upsert({
+			term: "SRP",
+			quickSummary: "Seeded SRP text.",
+			summaryOrigin: "seed",
+		});
+		await upsert.execute("ov-5", {
+			term: "SRP",
+			quickSummary: "Escort complex that pauses translation and docks ribosomes on the ER.",
+		});
+		const srp = store.get("srp")!;
+		assert.equal(srp.quickSummary, "Escort complex that pauses translation and docks ribosomes on the ER.");
+		assert.equal(srp.summaryOrigin, "llm");
+	});
+});
+
+test("Boundaries (119/120/121 + whitespace collapse) in glossary_upsert overflow offload", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		const tools = createGlossaryTools(
+			{ store, onMutate: () => undefined },
+			{ chatId: "chat-bounds", agent: "teacher" },
+		);
+		const upsert = tools.find((t) => t.name === "glossary_upsert")!;
+
+		const s119 = "a".repeat(119);
+		const s120 = "b".repeat(120);
+		const s121 = "c".repeat(121);
+		const ws120Raw = `${"d".repeat(118)}   x`; // raw 122, normalized 120 -> NO offload
+		const ws121Raw = `${"e".repeat(119)}   x`; // raw 123, normalized 121 -> OFFLOAD normalized 121
+
+		await upsert.execute("b-119", { term: "Bound119", quickSummary: s119 });
+		await upsert.execute("b-120", { term: "Bound120", quickSummary: s120 });
+		await upsert.execute("b-121", { term: "Bound121", quickSummary: s121 });
+		await upsert.execute("b-ws120", { term: "BoundWs120", quickSummary: ws120Raw });
+		await upsert.execute("b-ws121", { term: "BoundWs121", quickSummary: ws121Raw });
+
+		assert.equal(store.get("bound119")!.quickSummary, s119);
+		assert.equal(store.get("bound119")!.detailsByCourse.length, 0);
+
+		assert.equal(store.get("bound120")!.quickSummary, s120);
+		assert.equal(store.get("bound120")!.detailsByCourse.length, 0);
+
+		assert.ok(store.get("bound121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("bound121")!.detailsByCourse.length, 1);
+		assert.equal(store.get("bound121")!.detailsByCourse[0]!.markdown, s121);
+
+		assert.equal(store.get("boundws120")!.quickSummary, `${"d".repeat(118)} x`);
+		assert.equal(store.get("boundws120")!.detailsByCourse.length, 0);
+
+		assert.ok(store.get("boundws121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("boundws121")!.detailsByCourse.length, 1);
+		assert.equal(store.get("boundws121")!.detailsByCourse[0]!.markdown, `${"e".repeat(119)} x`);
 	});
 });

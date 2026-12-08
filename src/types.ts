@@ -6,7 +6,7 @@
 export const GLOSSARY_STORE_VERSION = 1 as const;
 
 export const MAX_TERM_LEN = 120;
-export const MAX_QUICK_SUMMARY_LEN = 220;
+export const MAX_QUICK_SUMMARY_LEN = 120;
 export const MAX_DETAIL_MARKDOWN_LEN = 2000;
 export const MAX_COURSE_TAG_LEN = 80;
 export const MAX_COURSE_DETAILS = 20;
@@ -28,6 +28,7 @@ export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export type GlossaryKind = "concept" | "process";
+export type GlossarySummaryOrigin = "seed" | "llm" | "user";
 
 export interface GlossaryCourseDetail {
 	courseTag: string;
@@ -51,6 +52,7 @@ export interface GlossaryEntry {
 	aliases: string[];
 	strictCase?: boolean;
 	quickSummary: string;
+	summaryOrigin?: GlossarySummaryOrigin;
 	processSteps?: string[];
 	detailsByCourse: GlossaryCourseDetail[];
 	sources: GlossarySource[];
@@ -100,6 +102,7 @@ export interface GlossaryUpsertInput {
 	aliases?: string[];
 	strictCase?: boolean;
 	quickSummary: string;
+	summaryOrigin?: GlossarySummaryOrigin;
 	processSteps?: string[];
 	/** Alias for processSteps accepted from tools/extractors. */
 	steps?: string[];

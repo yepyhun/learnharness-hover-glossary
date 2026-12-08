@@ -26,15 +26,15 @@
 	box-sizing: border-box;
 	width: max-content;
 	min-width: 200px;
-	max-width: min(320px, calc(100vw - 16px));
-	padding: 10px 12px;
+	max-width: min(288px, calc(100vw - 16px));
+	padding: 8px 11px;
 	border-radius: var(--radius, 8px);
 	border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
 	background: var(--popover, var(--card, #ffffff));
 	color: var(--popover-foreground, var(--foreground, #111827));
 	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
 	font-size: 13px;
-	line-height: 1.45;
+	line-height: 1.4;
 	opacity: 0;
 	transform: scale(0.96) translateY(2px);
 	pointer-events: auto;
@@ -76,9 +76,15 @@
 }
 
 .cg-tooltip-summary {
-	margin: 0 0 8px 0;
+	margin: 0 0 7px 0;
 	color: var(--muted-foreground, #4b5563);
 	font-size: 12.5px;
+	line-height: 1.4;
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 3;
+	line-clamp: 3;
+	overflow: hidden;
 	overflow-wrap: anywhere;
 	word-break: break-word;
 }

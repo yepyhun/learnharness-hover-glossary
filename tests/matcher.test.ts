@@ -27,6 +27,11 @@ const HU_MITOKONDRIALISAN = "mitokondri\u00e1lisan";
 const ALPHA_HELIX = "\u03b1-helix";
 const ALPHA_HELIXEK = "\u03b1-helixek";
 const DE_STRASSE = "Stra\u00dfe";
+const HU_ANAFAZIS = "Anaf\u00e1zis";
+const HU_ANAFAZIS_A = "Anaf\u00e1zis A";
+const HU_ANAFAZIS_B = "Anaf\u00e1zis B";
+const HU_SZEPARAZ = "szepar\u00e1z";
+const HU_SZEKURIN_PATHWAY = "Szekurin\u2013szepar\u00e1z\u2013kohezin \u00fatvonal";
 
 function matchedSlices(text: string, entries: MatchableEntry[]): Array<{ key: string; text: string }> {
 	const matcher = createGlossaryMatcher(entries);
@@ -296,6 +301,151 @@ test("zero overlapping or nested spans and global longest-match-first ordering",
 	// Verify strict non-overlap invariant
 	for (let i = 1; i < ranges.length; i++) {
 		assert.ok(ranges[i - 1]!.end <= ranges[i]!.start);
+	}
+});
+
+test("D-1 & D-3: 2-pass canonical term > alias priority prevents cross-entry hijacking regardless of order", () => {
+	// D-1: Parent entry with dirty legacy sub-phase aliases must NEVER hijack canonical sub-phase entries
+	const anaphaseForward: MatchableEntry[] = [
+		{
+			slug: "anafazis",
+			term: HU_ANAFAZIS,
+			aliases: [HU_ANAFAZIS_A.toLowerCase(), HU_ANAFAZIS_B.toLowerCase()],
+		},
+		{ slug: "anafazis-a", term: HU_ANAFAZIS_A },
+		{ slug: "anafazis-b", term: HU_ANAFAZIS_B },
+	];
+	const anaphaseText = `${HU_ANAFAZIS} splits into ${HU_ANAFAZIS_A} and ${HU_ANAFAZIS_B}.`;
+	const expectedAnaphase = [
+		{ key: "anafazis", text: HU_ANAFAZIS },
+		{ key: "anafazis-a", text: HU_ANAFAZIS_A },
+		{ key: "anafazis-b", text: HU_ANAFAZIS_B },
+	];
+	assert.deepEqual(matchedSlices(anaphaseText, anaphaseForward), expectedAnaphase);
+	assert.deepEqual(matchedSlices(anaphaseText, [...anaphaseForward].reverse()), expectedAnaphase);
+
+	// D-3: Bundled pathway entry (listed first with alphabetically earlier slug) must NEVER hijack canonical terms
+	const pathwayEntries: MatchableEntry[] = [
+		{
+			slug: "a-bundled-pathway",
+			term: HU_SZEKURIN_PATHWAY,
+			aliases: ["szekurin", HU_SZEPARAZ, "kohezin"],
+		},
+		{ slug: "szekurin", term: "Szekurin" },
+		{ slug: "szeparaz", term: `Szepar\u00e1z` },
+		{ slug: "kohezin", term: "Kohezin" },
+	];
+	const pathwayText = `Szekurin inhibits ${HU_SZEPARAZ}, protecting kohezin rings.`;
+	const expectedPathway = [
+		{ key: "szekurin", text: "Szekurin" },
+		{ key: "szeparaz", text: HU_SZEPARAZ },
+		{ key: "kohezin", text: "kohezin" },
+	];
+	assert.deepEqual(matchedSlices(pathwayText, pathwayEntries), expectedPathway);
+	assert.deepEqual(matchedSlices(pathwayText, [...pathwayEntries].reverse()), expectedPathway);
+});
+
+test("D-4 & W-2: cross-bucket canonical beats strict alias and duplicate-canonical ties are deterministic", () => {
+	// Cross-bucket: Rb has strictCase: true alias "E2F", while E2F has strictCase: false canonical term "E2F"
+	const crossBucketA: MatchableEntry[] = [
+		{ slug: "rb", term: "Rb", aliases: ["E2F"], strictCase: true },
+		{ slug: "e2f", term: "E2F", strictCase: false },
+	];
+	const crossBucketB = [...crossBucketA].reverse();
+	const text = "E2F activates S-phase when released by Rb.";
+	const expected = [
+		{ key: "e2f", text: "E2F" },
+		{ key: "rb", text: "Rb" },
+	];
+	assert.deepEqual(matchedSlices(text, crossBucketA), expected);
+	assert.deepEqual(matchedSlices(text, crossBucketB), expected);
+
+	// W-2: Duplicate canonical terms resolve deterministically by slug.localeCompare regardless of input order
+	const dupForward: MatchableEntry[] = [
+		{ slug: "alpha-entry", term: "Cytosol" },
+		{ slug: "zeta-entry", term: "Cytosol" },
+	];
+	const dupReverse = [...dupForward].reverse();
+	assert.deepEqual(matchedSlices("Cytosol is aqueous.", dupForward), [
+		{ key: "alpha-entry", text: "Cytosol" },
+	]);
+	assert.deepEqual(matchedSlices("Cytosol is aqueous.", dupReverse), [
+		{ key: "alpha-entry", text: "Cytosol" },
+	]);
+});
+
+test("Property: permutation invariance across 16 deterministic shuffles and prototype-key text safety", () => {
+	const corpus: MatchableEntry[] = [
+		{ slug: "anaphase", term: "Anaphase", aliases: ["anaphase A", "anaphase B"] },
+		{ slug: "anaphase-a", term: "Anaphase A" },
+		{ slug: "anaphase-b", term: "Anaphase B" },
+		{ slug: "rb", term: "Rb", aliases: ["E2F"], strictCase: true },
+		{ slug: "e2f", term: "E2F", strictCase: false },
+		{
+			slug: "a-bundled-pathway",
+			term: "Securin\u2013separase\u2013cohesin pathway",
+			aliases: ["securin", "separase", "cohesin"],
+		},
+		{ slug: "securin", term: "Securin" },
+		{ slug: "separase", term: "Separase" },
+		{ slug: "cohesin", term: "Cohesin" },
+		{ slug: "snare", term: "SNARE", aliases: ["v-SNARE"] },
+		{ slug: "v-snare", term: "v-SNARE" },
+		{ slug: "dup-alpha", term: "Cytosol" },
+		{ slug: "dup-zeta", term: "Cytosol" },
+	];
+
+	const sampleText =
+		"During Anaphase, Anaphase A and Anaphase B separate chromatids as securin releases separase to cleave cohesin; " +
+		"E2F frees from Rb in Cytosol while v-SNARE pairs with SNARE (ignoring __proto__, constructor, and toString).";
+
+	const expected = [
+		{ key: "anaphase", text: "Anaphase" },
+		{ key: "anaphase-a", text: "Anaphase A" },
+		{ key: "anaphase-b", text: "Anaphase B" },
+		{ key: "securin", text: "securin" },
+		{ key: "separase", text: "separase" },
+		{ key: "cohesin", text: "cohesin" },
+		{ key: "e2f", text: "E2F" },
+		{ key: "rb", text: "Rb" },
+		{ key: "dup-alpha", text: "Cytosol" },
+		{ key: "v-snare", text: "v-SNARE" },
+		{ key: "snare", text: "SNARE" },
+	];
+
+	// Deterministic seeded Fisher-Yates (LCG) across 16 permutations (forward, reverse, + 14 seeded shuffles)
+	const makePerm = (seed: number): MatchableEntry[] => {
+		const arr = [...corpus];
+		let state = seed >>> 0;
+		for (let i = arr.length - 1; i > 0; i--) {
+			state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+			const j = state % (i + 1);
+			const tmp = arr[i]!;
+			arr[i] = arr[j]!;
+			arr[j] = tmp;
+		}
+		return arr;
+	};
+
+	const permutations: MatchableEntry[][] = [
+		corpus,
+		[...corpus].reverse(),
+		...Array.from({ length: 14 }, (_, idx) => makePerm(1337 + idx * 7919)),
+	];
+	assert.equal(permutations.length, 16);
+
+	const baselineRanges = createGlossaryMatcher(corpus).matchText(sampleText);
+	assert.deepEqual(
+		baselineRanges.map((r) => ({ key: r.key, text: sampleText.slice(r.start, r.end) })),
+		expected,
+	);
+
+	for (let p = 0; p < permutations.length; p++) {
+		const ranges = createGlossaryMatcher(permutations[p]!).matchText(sampleText);
+		assert.deepEqual(ranges, baselineRanges, `permutation #${p} produced divergent spans/slugs`);
+		for (let i = 1; i < ranges.length; i++) {
+			assert.ok(ranges[i - 1]!.end <= ranges[i]!.start, `permutation #${p} produced overlapping spans`);
+		}
 	}
 });
 

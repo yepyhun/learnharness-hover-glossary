@@ -19,7 +19,8 @@ function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 		});
 }
 
-test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 220 clamp", async () => {
+test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 120 clamp", async () => {
+	assert.equal(MAX_QUICK_SUMMARY_LEN, 120);
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
 		store.load();
@@ -374,5 +375,393 @@ test("BLOCKER #3 regression: failed persistSync rolls back in-memory state, cool
 		const afterRecover = await store.recordLookup("copi");
 		assert.equal(afterRecover.recorded, true, "cooldown must not stay poisoned after failed recordLookup");
 		assert.equal(afterRecover.lookupCount, 1);
+	});
+});
+
+test("D-5 (B-1): summaryOrigin monotonic guard, seed upgrades, fail-closed validation, and reload round-trip", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// 1. Seeded entry can be upgraded by "llm" even when preserveExistingSummary is true
+		await store.upsert({
+			term: "SNARE",
+			quickSummary: "Seeded graph lead for SNARE.",
+			summaryOrigin: "seed",
+			preserveExistingSummary: true,
+		});
+		assert.equal(store.get("snare")?.summaryOrigin, "seed");
+
+		const upgradedByLlm = await store.upsert({
+			term: "SNARE",
+			quickSummary: "Zipper proteins that fuse vesicles with target membranes.",
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		assert.equal(upgradedByLlm.entry.quickSummary, "Zipper proteins that fuse vesicles with target membranes.");
+		assert.equal(upgradedByLlm.entry.summaryOrigin, "llm");
+
+		// 2. "seed" NEVER downgrades an existing "llm" entry (even without preserveExistingSummary)
+		const blockedSeedOnLlm = await store.upsert({
+			term: "SNARE",
+			quickSummary: "Saved from study session: SNARE",
+			summaryOrigin: "seed",
+		});
+		assert.equal(blockedSeedOnLlm.entry.quickSummary, "Zipper proteins that fuse vesicles with target membranes.");
+		assert.equal(blockedSeedOnLlm.entry.summaryOrigin, "llm");
+
+		// 3. Seeded entry can also be upgraded by "user" even with preserveExistingSummary
+		await store.upsert({
+			term: "COPII",
+			quickSummary: "Seeded COPII text.",
+			summaryOrigin: "seed",
+		});
+		const upgradedByUser = await store.upsert({
+			term: "COPII",
+			quickSummary: "ER-exit vesicle coat heading toward Golgi.",
+			summaryOrigin: "user",
+			preserveExistingSummary: true,
+		});
+		assert.equal(upgradedByUser.entry.quickSummary, "ER-exit vesicle coat heading toward Golgi.");
+		assert.equal(upgradedByUser.entry.summaryOrigin, "user");
+
+		// 4. "user" summary is NEVER overwritten by "llm" or "seed" even WITHOUT preserveExistingSummary
+		const blockedLlmOnUser = await store.upsert({
+			term: "COPII",
+			quickSummary: "LLM attempted overwrite of user cue.",
+			summaryOrigin: "llm",
+			detail: "Extra course note still merges.",
+			courseTag: "Cell Biology",
+		});
+		assert.equal(blockedLlmOnUser.entry.quickSummary, "ER-exit vesicle coat heading toward Golgi.");
+		assert.equal(blockedLlmOnUser.entry.summaryOrigin, "user");
+		assert.equal(blockedLlmOnUser.entry.detailsByCourse.length, 1);
+
+		const blockedSeedOnUser = await store.upsert({
+			term: "COPII",
+			quickSummary: "Offline seed overwrite attempt.",
+			summaryOrigin: "seed",
+		});
+		assert.equal(blockedSeedOnUser.entry.quickSummary, "ER-exit vesicle coat heading toward Golgi.");
+		assert.equal(blockedSeedOnUser.entry.summaryOrigin, "user");
+
+		// 5. Fail-closed invalid summaryOrigin rejection in upsert() (RPC protection)
+		for (const invalid of ["admin", "", 42, null]) {
+			await assert.rejects(
+				() =>
+					store.upsert({
+						term: "InvalidOrigin",
+						quickSummary: "Valid text.",
+						summaryOrigin: invalid as unknown as "user",
+					}),
+				/summaryOrigin must be "seed", "llm", or "user"/,
+			);
+		}
+		assert.equal(store.get("invalidorigin"), null);
+
+		// 6. Legacy entry (no summaryOrigin) + bogus persisted summaryOrigin sanitization on load
+		const rawOnDisk = JSON.parse(fs.readFileSync(store.filePath, "utf8")) as {
+			version: number;
+			entries: Record<string, Record<string, unknown>>;
+			watermarks: Record<string, unknown>;
+		};
+		rawOnDisk.entries["legacy-item"] = {
+			slug: "legacy-item",
+			term: "LegacyItem",
+			kind: "concept",
+			aliases: [],
+			quickSummary: "Pre-existing legacy summary.",
+			detailsByCourse: [],
+			sources: [],
+			muted: false,
+			lookupCount: 0,
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		};
+		rawOnDisk.entries["bogus-origin"] = {
+			slug: "bogus-origin",
+			term: "BogusOrigin",
+			kind: "concept",
+			aliases: [],
+			quickSummary: "Sanitized on load.",
+			summaryOrigin: "not-a-valid-origin",
+			detailsByCourse: [],
+			sources: [],
+			muted: false,
+			lookupCount: 0,
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		};
+		fs.writeFileSync(store.filePath, JSON.stringify(rawOnDisk, null, 2), "utf8");
+
+		const reloaded = new GlossaryStore(dir);
+		reloaded.load();
+		assert.equal(reloaded.get("snare")?.summaryOrigin, "llm");
+		assert.equal(reloaded.get("copii")?.summaryOrigin, "user");
+		assert.equal(reloaded.get("bogus-origin")?.summaryOrigin, undefined);
+		assert.equal("summaryOrigin" in (reloaded.get("bogus-origin") ?? {}), false);
+
+		// "seed" NEVER downgrades legacy (undefined) summary, and keeps summaryOrigin omitted
+		const seedOnLegacy = await reloaded.upsert({
+			slug: "legacy-item",
+			term: "LegacyItem",
+			quickSummary: "Seeded text should not replace legacy.",
+			summaryOrigin: "seed",
+		});
+		assert.equal(seedOnLegacy.entry.quickSummary, "Pre-existing legacy summary.");
+		assert.equal(seedOnLegacy.entry.summaryOrigin, undefined);
+		assert.equal("summaryOrigin" in seedOnLegacy.entry, false);
+
+		// "llm" with preserveExistingSummary keeps legacy summary and keeps summaryOrigin omitted
+		const llmPreserveOnLegacy = await reloaded.upsert({
+			slug: "legacy-item",
+			term: "LegacyItem",
+			quickSummary: "Background LLM text should respect preserveExistingSummary on legacy.",
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		assert.equal(llmPreserveOnLegacy.entry.quickSummary, "Pre-existing legacy summary.");
+		assert.equal(llmPreserveOnLegacy.entry.summaryOrigin, undefined);
+	});
+});
+
+test("W-1: legacy persisted quickSummary > 120 preserves full text in detailsByCourse General on load", async () => {
+	await withTempDir(async (dir) => {
+		const longLegacyText =
+			"Legacy persisted summary exceeding the 120-character flash cap so upgrading learners never silently lose the tail of their older notes when loading the glossary store.";
+		assert.ok(longLegacyText.length > 120);
+
+		const raw = JSON.stringify({
+			version: 1,
+			entries: {
+				"legacy-empty-details": {
+					slug: "legacy-empty-details",
+					term: "LegacyEmpty",
+					kind: "concept",
+					aliases: [],
+					quickSummary: longLegacyText,
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-02-01T00:00:00.000Z",
+				},
+				"legacy-with-details": {
+					slug: "legacy-with-details",
+					term: "LegacyWithDetails",
+					kind: "concept",
+					aliases: [],
+					quickSummary: longLegacyText,
+					detailsByCourse: [
+						{
+							courseTag: "Cell Biology",
+							markdown: "Existing structured note.",
+							updatedAt: "2026-02-01T00:00:00.000Z",
+						},
+					],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-02-01T00:00:00.000Z",
+				},
+				"legacy-padded-short": {
+					slug: "legacy-padded-short",
+					term: "LegacyPadded",
+					kind: "concept",
+					aliases: [],
+					quickSummary: `${" ".repeat(100)}Short after whitespace normalization.${" ".repeat(50)}`,
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-02-01T00:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		});
+		fs.writeFileSync(path.join(dir, "glossary.json"), raw, "utf8");
+
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		const emptyDetails = store.get("legacy-empty-details")!;
+		assert.ok(emptyDetails.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(emptyDetails.detailsByCourse.length, 1);
+		assert.equal(emptyDetails.detailsByCourse[0]!.courseTag, "General");
+		assert.equal(emptyDetails.detailsByCourse[0]!.markdown, longLegacyText);
+
+		const withDetails = store.get("legacy-with-details")!;
+		assert.ok(withDetails.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(withDetails.detailsByCourse.length, 1);
+		assert.equal(withDetails.detailsByCourse[0]!.courseTag, "Cell Biology");
+
+		const paddedShort = store.get("legacy-padded-short")!;
+		assert.equal(paddedShort.quickSummary, "Short after whitespace normalization.");
+		assert.equal(paddedShort.detailsByCourse.length, 0);
+	});
+});
+
+test("Property: full 24-cell monotonic summaryOrigin truth table (existing x incoming x preserveExistingSummary)", async () => {
+	await withTempDir(async (dir) => {
+		const existingOrigins: Array<undefined | "seed" | "llm" | "user"> = [undefined, "seed", "llm", "user"];
+		const incomingOrigins: Array<"seed" | "llm" | "user"> = ["seed", "llm", "user"];
+		const preserveFlags = [false, true];
+
+		let cellCount = 0;
+		for (const existingOrigin of existingOrigins) {
+			for (const incomingOrigin of incomingOrigins) {
+				for (const preserveExistingSummary of preserveFlags) {
+					cellCount++;
+					const slug = `cell-${existingOrigin ?? "legacy"}-${incomingOrigin}-${preserveExistingSummary ? "p1" : "p0"}`;
+					const cellDir = path.join(dir, slug);
+					fs.mkdirSync(cellDir, { recursive: true });
+
+					// Seed initial state on disk so legacy (undefined) is exact without default "user"
+					const initialSummary = `Initial (${existingOrigin ?? "legacy"}) summary.`;
+					const incomingSummary = `Incoming (${incomingOrigin}) summary.`;
+					const rawInitial = {
+						version: 1,
+						entries: {
+							[slug]: {
+								slug,
+								term: `Term ${cellCount}`,
+								kind: "concept",
+								aliases: [],
+								quickSummary: initialSummary,
+								...(existingOrigin !== undefined ? { summaryOrigin: existingOrigin } : {}),
+								detailsByCourse: [],
+								sources: [],
+								muted: false,
+								lookupCount: 0,
+								createdAt: "2026-01-01T00:00:00.000Z",
+								updatedAt: "2026-01-01T00:00:00.000Z",
+							},
+						},
+						watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+					};
+					fs.writeFileSync(path.join(cellDir, "glossary.json"), JSON.stringify(rawInitial), "utf8");
+
+					const store = new GlossaryStore(cellDir);
+					store.load();
+
+					const res = await store.upsert({
+						slug,
+						term: `Term ${cellCount}`,
+						quickSummary: incomingSummary,
+						summaryOrigin: incomingOrigin,
+						preserveExistingSummary,
+					});
+
+					const expectedProtected =
+						(existingOrigin === "user" && incomingOrigin !== "user") ||
+						(incomingOrigin === "seed" && existingOrigin !== "seed");
+					const expectedCanUpgradeSeed = existingOrigin === "seed" && incomingOrigin !== "seed";
+					const expectedKeep = expectedProtected || (preserveExistingSummary && !expectedCanUpgradeSeed);
+
+					const expectedSummary = expectedKeep ? initialSummary : incomingSummary;
+					const expectedOrigin = expectedKeep ? existingOrigin : incomingOrigin;
+					const label = `cell(${String(existingOrigin)} -> ${incomingOrigin}, preserve=${preserveExistingSummary})`;
+
+					assert.equal(res.entry.quickSummary, expectedSummary, `${label}: quickSummary mismatch`);
+					assert.equal(res.entry.summaryOrigin, expectedOrigin, `${label}: summaryOrigin mismatch`);
+					if (expectedOrigin === undefined) {
+						assert.equal("summaryOrigin" in res.entry, false, `${label}: undefined summaryOrigin must be omitted`);
+					}
+
+					// Reload from disk to verify persistence parity
+					const reloaded = new GlossaryStore(cellDir);
+					reloaded.load();
+					const persisted = reloaded.get(slug)!;
+					assert.equal(persisted.quickSummary, expectedSummary, `${label}: persisted quickSummary mismatch`);
+					assert.equal(persisted.summaryOrigin, expectedOrigin, `${label}: persisted summaryOrigin mismatch`);
+				}
+			}
+		}
+		assert.equal(cellCount, 24);
+	});
+});
+
+test("Boundaries (119/120/121 + whitespace collapse) and prototype-pollution strings in summaryOrigin/load", async () => {
+	await withTempDir(async (dir) => {
+		const s119 = "a".repeat(119);
+		const s120 = "b".repeat(120);
+		const s121 = "c".repeat(121);
+		const wsCollapsesTo120 = `${"d".repeat(118)}   x`; // raw 122, normalized 120
+		const wsCollapsesTo121 = `${"e".repeat(119)}   x`; // raw 123, normalized 121
+
+		const makeEntry = (slug: string, quickSummary: string, summaryOrigin?: unknown) => ({
+			slug,
+			term: slug,
+			kind: "concept",
+			aliases: [],
+			quickSummary,
+			...(summaryOrigin !== undefined ? { summaryOrigin } : {}),
+			detailsByCourse: [],
+			sources: [],
+			muted: false,
+			lookupCount: 0,
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		});
+
+		const raw = JSON.stringify({
+			version: 1,
+			entries: {
+				b119: makeEntry("b119", s119),
+				b120: makeEntry("b120", s120),
+				b121: makeEntry("b121", s121),
+				ws120: makeEntry("ws120", wsCollapsesTo120),
+				ws121: makeEntry("ws121", wsCollapsesTo121),
+				"proto-origin": makeEntry("proto-origin", "Valid summary.", "__proto__"),
+				"ctor-origin": makeEntry("ctor-origin", "Valid summary.", "constructor"),
+				"tostr-origin": makeEntry("tostr-origin", "Valid summary.", "toString"),
+				toString: makeEntry("toString", "Safe object-null entry."),
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		});
+		fs.writeFileSync(path.join(dir, "glossary.json"), raw, "utf8");
+
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// 119 and 120: NO offload
+		assert.equal(store.get("b119")!.quickSummary, s119);
+		assert.equal(store.get("b119")!.detailsByCourse.length, 0);
+		assert.equal(store.get("b120")!.quickSummary, s120);
+		assert.equal(store.get("b120")!.detailsByCourse.length, 0);
+
+		// 121: offloads full 121 chars to General and clamps quickSummary <= 120
+		assert.ok(store.get("b121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("b121")!.detailsByCourse.length, 1);
+		assert.equal(store.get("b121")!.detailsByCourse[0]!.courseTag, "General");
+		assert.equal(store.get("b121")!.detailsByCourse[0]!.markdown, s121);
+
+		// Whitespace-collapsing boundary: 120 -> no offload, 121 -> offload normalized 121
+		assert.equal(store.get("ws120")!.quickSummary, `${"d".repeat(118)} x`);
+		assert.equal(store.get("ws120")!.detailsByCourse.length, 0);
+		assert.ok(store.get("ws121")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("ws121")!.detailsByCourse.length, 1);
+		assert.equal(store.get("ws121")!.detailsByCourse[0]!.markdown, `${"e".repeat(119)} x`);
+
+		// Prototype-pollution summaryOrigin values sanitize to undefined on load and reject in upsert()
+		for (const slug of ["proto-origin", "ctor-origin", "tostr-origin"]) {
+			assert.equal(store.get(slug)!.summaryOrigin, undefined);
+		}
+		assert.equal(store.get("toString")!.quickSummary, "Safe object-null entry.");
+
+		for (const badOrigin of ["__proto__", "constructor", "toString", "admin"]) {
+			await assert.rejects(
+				() =>
+					store.upsert({
+						term: "RejectBadOrigin",
+						quickSummary: "Summary.",
+						summaryOrigin: badOrigin as unknown as "user",
+					}),
+				/summaryOrigin must be "seed", "llm", or "user"/,
+			);
+		}
 	});
 });

@@ -345,7 +345,7 @@ export class GlossaryTooltipController {
 			? el.getBoundingClientRect()
 			: { width: 280, height: 110, left: 0, top: 0, right: 280, bottom: 110 };
 
-		const tipWidth = tipRect.width > 0 ? tipRect.width : Math.min(320, vw - VIEWPORT_MARGIN_PX * 2);
+		const tipWidth = tipRect.width > 0 ? tipRect.width : Math.min(288, vw - VIEWPORT_MARGIN_PX * 2);
 		const tipHeight = tipRect.height > 0 ? tipRect.height : 110;
 
 		const spaceBelow = vh - triggerRect.bottom - VIEWPORT_MARGIN_PX;

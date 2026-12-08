@@ -19,7 +19,7 @@ import {
 	TOOLTIP_HOVER_BRIDGE_MS,
 	TOOLTIP_LOOKUP_DWELL_MS,
 } from "../src/tooltip.ts";
-import type { GlossaryEntry, GlossaryIndexItem } from "../src/types.ts";
+import { MAX_QUICK_SUMMARY_LEN, type GlossaryEntry, type GlossaryIndexItem } from "../src/types.ts";
 
 async function withDom(fn: (dom: ReturnType<typeof parseHTML>) => void | Promise<void>): Promise<void> {
 	const dom = parseHTML("<!doctype html><html><body></body></html>");
@@ -672,6 +672,127 @@ test("BLOCKER #1 regression: createNew ('+ Add concept') transitions to detail v
 			"Rab GTPase",
 			"Detail view must show newly saved term",
 		);
+
+		mountCtrl.abort();
+		dispose();
+	});
+});
+
+test("D-8: tooltip 288px width + 3-line summary clamp, positionTooltip fallback, and edit form N/120 + summaryOrigin user", async () => {
+	// 1. CSS rules for tight 288px flashcard and 3-line clamp
+	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
+	const tooltipBlock = /\.cg-tooltip\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+	assert.ok(tooltipBlock.includes("min(288px, calc(100vw - 16px))"), ".cg-tooltip must clamp max-width to 288px");
+
+	const summaryBlock = /\.cg-tooltip-summary\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+	assert.ok(summaryBlock.includes("-webkit-line-clamp: 3"), ".cg-tooltip-summary must set -webkit-line-clamp: 3");
+	assert.ok(summaryBlock.includes("line-clamp: 3"), ".cg-tooltip-summary must set line-clamp: 3");
+	assert.ok(summaryBlock.includes("overflow: hidden"), ".cg-tooltip-summary must set overflow: hidden");
+	assert.ok(summaryBlock.includes("overflow-wrap: anywhere"), ".cg-tooltip-summary must keep overflow-wrap: anywhere");
+
+	// 2. Runtime DOM test: positionTooltip uses 288px fallback width on narrow 400px viewport & edit form submits N/120 + summaryOrigin: "user"
+	await withDom(async (dom) => {
+		Object.defineProperty(dom.window, "innerWidth", { value: 400, configurable: true });
+		const host = createMockFrontendHost({
+			pathname: "/plugins/concept-glossary/overview",
+			entries: [SAMPLE_COPI],
+		});
+		const upsertPayloads: Array<Record<string, unknown>> = [];
+		const origCall = host.ctx.call;
+		host.ctx.call = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.upsert") {
+				upsertPayloads.push(input as Record<string, unknown>);
+				const p = input as { term: string; quickSummary: string; summaryOrigin?: "user" | "llm" | "seed" };
+				return {
+					entry: {
+						...SAMPLE_COPI,
+						term: p.term,
+						quickSummary: p.quickSummary,
+						summaryOrigin: p.summaryOrigin,
+					},
+					created: false,
+					revision: 2,
+				} as T;
+			}
+			return origCall<T>(op, input);
+		};
+
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true, searchDebounceMs: 0 });
+		const dec = host.decorators[0]!;
+
+		// Trigger near right edge of 400px viewport with unmeasured tooltip (width 0 -> fallback 288 -> left = 400 - 288 - 8 = 104px)
+		const span = document.createElement("span");
+		span.getBoundingClientRect = () =>
+			({ left: 360, top: 100, right: 390, bottom: 120, width: 30, height: 20, x: 360, y: 100, toJSON: () => ({}) }) as DOMRect;
+		document.body.appendChild(span);
+
+		dec.onEnter?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "keyboard",
+		});
+		const tipEl = document.body.querySelector(".cg-tooltip") as HTMLElement | null;
+		assert.ok(tipEl, "tooltip should open on keyboard focus");
+		assert.equal(tipEl.style.left, "104px", "positionTooltip fallback width must be 288px (400 - 288 - 8 = 104px)");
+
+		// Edit form: maxLength === 120, live N/120 counter, submits summaryOrigin: "user"
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const mountCtrl = new AbortController();
+		host.views.get("overview")!.mount(container, mountCtrl.signal);
+		const addBtn = container.querySelector('[data-action="add-concept"]') as HTMLButtonElement;
+		addBtn.click();
+
+		const form = host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement;
+		const summaryArea = form.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement;
+		const counter = form.querySelector(".cg-tabular") as HTMLElement;
+		assert.equal(MAX_QUICK_SUMMARY_LEN, 120);
+		assert.equal(summaryArea.maxLength, 120);
+		assert.equal(counter.textContent, "0/120");
+
+		(form.querySelector('input[name="term"]') as HTMLInputElement).value = "KDEL";
+		summaryArea.value = "ER return tag.";
+		summaryArea.dispatchEvent(new Event("input"));
+		assert.equal(counter.textContent, "14/120");
+
+		form.dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(upsertPayloads.length, 1);
+		assert.equal(upsertPayloads[0]!.summaryOrigin, "user");
+
+		// break-ui worst case: 200-char unbreakable IUPAC string in narrow 320px viewport tooltip
+		Object.defineProperty(dom.window, "innerWidth", { value: 320, configurable: true });
+		const iupac200 = "2-amino-3-(4-hydroxyphenyl)propanoicacidunbreakableiupacchain".repeat(4).slice(0, 200);
+		const iupacEntry: GlossaryEntry = {
+			...SAMPLE_COPI,
+			slug: "iupac-worst",
+			term: iupac200,
+			quickSummary: iupac200.slice(0, MAX_QUICK_SUMMARY_LEN),
+		};
+		const narrowHost = createMockFrontendHost({ entries: [iupacEntry] });
+		const disposeNarrow = await activateFrontend(narrowHost.ctx, { isFinePointer: () => true });
+		const narrowDec = narrowHost.decorators[0]!;
+		const narrowSpan = document.createElement("span");
+		narrowSpan.getBoundingClientRect = () =>
+			({ left: 260, top: 100, right: 310, bottom: 120, width: 50, height: 20, x: 260, y: 100, toJSON: () => ({}) }) as DOMRect;
+		document.body.appendChild(narrowSpan);
+
+		narrowDec.onEnter?.({
+			element: narrowSpan,
+			key: "iupac-worst",
+			matchedText: iupac200,
+			scope: "teaching:settled",
+			inputType: "keyboard",
+		});
+		const narrowTip = document.body.querySelector('.cg-tooltip[data-slug="iupac-worst"]') as HTMLElement | null;
+		assert.ok(narrowTip, "narrow 320px viewport must render unbreakable IUPAC tooltip");
+		const parsedLeft = Number.parseInt(narrowTip.style.left, 10);
+		assert.ok(parsedLeft >= 8 && parsedLeft <= 320 - 288 - 8, `tooltip left ${parsedLeft}px must stay within 320px viewport margins`);
+		assert.equal(narrowTip.querySelector(".cg-tooltip-title")?.textContent, iupac200);
+		assert.equal(narrowTip.querySelector(".cg-tooltip-summary")?.textContent, iupac200.slice(0, MAX_QUICK_SUMMARY_LEN));
+		disposeNarrow();
 
 		mountCtrl.abort();
 		dispose();

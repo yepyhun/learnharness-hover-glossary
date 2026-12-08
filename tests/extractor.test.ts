@@ -14,10 +14,15 @@ import type {
 } from "learnharness-plugin-api";
 import {
 	GlossaryExtractor,
+	buildSystemPrompt,
+	extractCleanLead,
+	isAtomicSeedTerm,
+	parseExtractedEntriesJson,
 	resolveExtractionModel,
 	seedFromGraph,
 } from "../src/extractor.ts";
 import { GlossaryStore } from "../src/store.ts";
+import { MAX_QUICK_SUMMARY_LEN } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-extractor-test-"));
@@ -397,5 +402,474 @@ test("graceful offline no-op leaves watermarks unchanged; mid-flight abort commi
 		assert.equal(store.isChatSeeded("chat-offline"), false, "aborted run must not advance watermark");
 		assert.equal(updatedCount, 0);
 		abortExtractor.dispose();
+	});
+});
+
+test("D-1 & D-2 (B-3): isAtomicSeedTerm accepts atomic hyphen/formula terms and rejects multiline, bundles, and dangling hyphens", () => {
+	const accepted = [
+		"SNARE",
+		"v-SNARE",
+		"t-SNARE",
+		"cis-Golgi",
+		"alpha-tubulin",
+		"\u03b1-tubulin",
+		"G1/S checkpoint",
+		"Na+/K+ ATPase",
+		"rough ER",
+		"Golgi apparatus",
+		"Lysosome",
+		"3'-OH",
+		"B-tree",
+		"Anaf\u00e1zis A",
+		"Anaf\u00e1zis B",
+		"Okazaki-fragmentum",
+	];
+	for (const term of accepted) {
+		assert.equal(isAtomicSeedTerm(term), true, `expected atomic term to be accepted: ${JSON.stringify(term)}`);
+	}
+
+	const rejected = [
+		"COPI\nCOPII",
+		"COPI\r\nCOPII",
+		"- COPI",
+		"COPI -",
+		"-foo",
+		"foo-",
+		"Anaf\u00e1zis A \u00e9s anaf\u00e1zis B",
+		"v-SNARE \u00e9s t-SNARE",
+		"KDEL \u00e9s KKXX visszak\u00fcld\u00e9si jelek",
+		"DNS- \u00e9s kromosz\u00f3masz\u00e1m",
+		"Rb\u2013E2F szab\u00e1lyoz\u00e1s",
+		"Restrikci\u00f3s pont (R-pont)",
+		"A vs B",
+		"A versus B",
+		"A / B",
+		"A & B",
+		"A\u2192B",
+		"co- and post-translational",
+		"x",
+		"A".repeat(41),
+	];
+	for (const term of rejected) {
+		assert.equal(isAtomicSeedTerm(term), false, `expected non-atomic term to be rejected: ${JSON.stringify(term)}`);
+	}
+});
+
+test("D-6 (B-3): extractCleanLead guards decimals, parens, anchored Unicode abbreviations, semicolons, and skips run-ons", () => {
+	// Short text <= 120 returns verbatim
+	assert.equal(extractCleanLead("Acidic organelle digesting waste.", 120), "Acidic organelle digesting waste.");
+
+	// Decimal pH 4.8 does NOT split prematurely; splits cleanly at first top-level sentence end
+	const decimalText =
+		"Acidic organelle operating at pH 4.8 for degradation. Additional textbook mechanism details extending well past one hundred twenty characters in total.";
+	assert.equal(extractCleanLead(decimalText, 120), "Acidic organelle operating at pH 4.8 for degradation.");
+
+	// Parenthesized abbreviation does NOT split inside parens
+	const parenAbbrevText =
+		"Specialized tissue (pl. idegrendszer) relaying signals quickly. Secondary explanatory paragraph pushing the total statement far beyond one hundred twenty characters.";
+	assert.equal(
+		extractCleanLead(parenAbbrevText, 120),
+		"Specialized tissue (pl. idegrendszer) relaying signals quickly.",
+	);
+
+	// Unparenthesized Unicode lowercase abbreviations (pl. \u00e1bra, e.g. in, z.B. \u00fcber) do NOT split
+	const unicodeAbbrevText =
+		"Vesicles route cargo, pl. \u00e1bra mutatja a k\u00f6rt. Further textbook notes continuing well past the one hundred twenty character flash summary limit.";
+	assert.equal(
+		extractCleanLead(unicodeAbbrevText, 120),
+		"Vesicles route cargo, pl. \u00e1bra mutatja a k\u00f6rt.",
+	);
+
+	const enAbbrevText =
+		"Coats select cargo, e.g. in retrograde sorting. Secondary explanation continuing well beyond the one hundred twenty character flash cap.";
+	assert.equal(extractCleanLead(enAbbrevText, 120), "Coats select cargo, e.g. in retrograde sorting.");
+
+	const deAbbrevText =
+		"Transport erfolgt, z.B. \u00fcber Vesikel. Zus\u00e4tzliche Erkl\u00e4rung und detaillierte Mechanismen weit \u00fcber das einhundertzwanzig Zeichen Limit hinausgehend.";
+	assert.ok(deAbbrevText.length > 120);
+	assert.equal(extractCleanLead(deAbbrevText, 120), "Transport erfolgt, z.B. \u00fcber Vesikel.");
+
+	// Anchored abbreviation guard: a normal 4+ letter word before a lowercase-starting sentence MUST split!
+	const anchoredWordText =
+		"Acidic vesicle. pH drops inside the lumen once proton pumps engage and hydrolases activate across the entire digestive pathway.";
+	assert.equal(extractCleanLead(anchoredWordText, 120), "Acidic vesicle.");
+
+	// Semicolon fallback when no complete sentence ends <= 120
+	const semiText =
+		"Acidic compartment digesting waste; contains over fifty hydrolytic enzymes activated at low lumenal pH and receives cargo via mannose-6-phosphate receptors";
+	assert.equal(extractCleanLead(semiText, 120), "Acidic compartment digesting waste");
+
+	// Unclosed paren + >120 run-on returns null (no mid-sentence ellipsis chop)
+	const unclosedParen =
+		"Organelle (acidic compartment at pH 4.8. digesting macromolecules; containing numerous hydrolytic enzymes active in late endosomal maturation pathways";
+	assert.equal(extractCleanLead(unclosedParen, 120), null);
+
+	// Pure >120 run-on with no clean boundary returns null
+	const runOn =
+		"A very long textbook proposition without any clean sentence boundary or semicolon inside the first one hundred twenty characters that should be skipped by Stage 1 seeding";
+	assert.equal(extractCleanLead(runOn, 120), null);
+});
+
+test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, and Stage 2/3 seed upgrade vs user protection", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// Pre-existing user-authored entry
+		await store.upsert({
+			term: "COPI",
+			quickSummary: "User-crafted COPI cue.",
+			summaryOrigin: "user",
+		});
+
+		const longStatement =
+			"Acidic organelle digesting cellular waste. Contains over 50 hydrolytic enzymes active at pH 4.8 and receives M6P-tagged cargo from the trans-Golgi network.";
+		const runOnStatement =
+			"A very long textbook proposition without any clean sentence boundary or semicolon inside the first one hundred twenty characters so Stage 1 skips it cleanly";
+
+		const graphSnapshot: GraphSnapshot = {
+			nodes: [
+				{
+					id: "g1",
+					name: "Lysosome",
+					statement: longStatement,
+					// Raw length 3 > 2 even though item 0 fails isAtomicSeedTerm -> MUST emit aliases: []!
+					aliases: ["Long non-atomic descriptive phrase", "alpha", "beta"],
+					createdAt: "2026-01-01T00:00:00.000Z",
+					provenance: [{ chatId: "c1", messageId: "m1" }],
+				},
+				{
+					id: "g2",
+					name: "Anaf\u00e1zis A \u00e9s anaf\u00e1zis B",
+					statement: "Bundled comparison node that must never enter Stage 1.",
+					aliases: ["Anaf\u00e1zis A", "Anaf\u00e1zis B"],
+					createdAt: "2026-01-01T00:00:00.000Z",
+					provenance: [],
+				},
+				{
+					id: "g3",
+					name: "RunOnNode",
+					statement: runOnStatement,
+					aliases: [],
+					createdAt: "2026-01-01T00:00:00.000Z",
+					provenance: [],
+				},
+			],
+		};
+
+		const session: ChatRecord = {
+			id: "chat-upgrade",
+			title: "Cell Biology",
+			createdAt: "2026-05-01T09:00:00.000Z",
+			updatedAt: "2026-05-01T09:05:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Explain Lysosome and COPI." },
+				{
+					id: "m1",
+					role: "assistant",
+					content: [{ type: "text", text: "Lysosome recycles cellular debris; COPI returns Golgi cargo." }],
+				},
+			],
+		};
+
+		const learning: PluginLearningData = {
+			directory: dir,
+			listSessions: () => [],
+			getSession: (id) => (id === "chat-upgrade" ? session : null),
+			graph: () => graphSnapshot,
+		};
+
+		const seeded = await seedFromGraph(store, learning);
+		assert.equal(seeded.added, 1, "only atomic clean-lead Lysosome should be seeded");
+		const lysoSeeded = store.get("lysosome")!;
+		assert.equal(lysoSeeded.quickSummary, "Acidic organelle digesting cellular waste.");
+		assert.equal(lysoSeeded.summaryOrigin, "seed");
+		assert.deepEqual(lysoSeeded.aliases, [], "W-3: raw aliases.length > 2 must drop all aliases before filtering");
+		assert.equal(lysoSeeded.detailsByCourse.length, 1);
+		assert.equal(lysoSeeded.detailsByCourse[0]!.courseTag, "Knowledge Graph");
+		assert.equal(lysoSeeded.detailsByCourse[0]!.markdown, longStatement);
+		assert.equal(store.get("runonnode"), null);
+
+		// Stage 2/3 LLM upgrades Stage-1 "seed" Lysosome -> "llm", while protecting "user" COPI!
+		let callNum = 0;
+		const controller = new AbortController();
+		const extractor = new GlossaryExtractor({
+			store,
+			learning,
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async () => {
+					callNum++;
+					if (callNum === 1) {
+						return okJsonResponse({
+							entries: [
+								{
+									term: "Lysosome",
+									kind: "concept",
+									quickSummary: "Cell recycling bag packed with acid enzymes that break down waste.",
+								},
+								{
+									term: "COPI",
+									kind: "concept",
+									quickSummary: "LLM attempt that must never overwrite user COPI cue.",
+								},
+							],
+						});
+					}
+					return okJsonResponse({ entries: [] });
+				},
+			},
+			signal: controller.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		await extractor.runChatNow("chat-upgrade");
+		const lysoUpgraded = store.get("lysosome")!;
+		assert.equal(lysoUpgraded.quickSummary, "Cell recycling bag packed with acid enzymes that break down waste.");
+		assert.equal(lysoUpgraded.summaryOrigin, "llm");
+
+		const copiProtected = store.get("copi")!;
+		assert.equal(copiProtected.quickSummary, "User-crafted COPI cue.");
+		assert.equal(copiProtected.summaryOrigin, "user");
+
+		extractor.dispose();
+	});
+});
+
+test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection detail & offline seed upgrade, prompt <= 120", async () => {
+	// 1. Prompt schema & anti-choked guidance check
+	const deltaPrompt = buildSystemPrompt("delta", 12);
+	const preseedPrompt = buildSystemPrompt("preseed", 15);
+	for (const prompt of [deltaPrompt, preseedPrompt]) {
+		assert.ok(prompt.includes(`<= ${MAX_QUICK_SUMMARY_LEN}`), "prompt instruction must interpolate MAX_QUICK_SUMMARY_LEN");
+		assert.ok(prompt.includes(`<=${MAX_QUICK_SUMMARY_LEN} chars`), "prompt JSON schema must interpolate MAX_QUICK_SUMMARY_LEN");
+		assert.equal(prompt.includes("220"), false, "prompt must not reference stale 220 limit");
+		assert.match(prompt, /one atomic concept per entry/i);
+		assert.match(prompt, /true synonyms/i);
+	}
+
+	// 2. parseExtractedEntriesJson overflow -> detail offload (whitespace-normalized)
+	const overflowSummary =
+		"Long LLM explanation exceeding one hundred twenty characters that should be preserved cleanly in detail before clamping quickSummary to the flash limit.";
+	assert.ok(overflowSummary.length > MAX_QUICK_SUMMARY_LEN);
+
+	const parsed = parseExtractedEntriesJson(
+		JSON.stringify({
+			entries: [
+				{ term: "AutoOffload", quickSummary: overflowSummary },
+				{ term: "BlankDetailOffload", quickSummary: overflowSummary, detail: "   " },
+				{ term: "KeepExplicitDetail", quickSummary: overflowSummary, detail: "Explicit richer note." },
+				{
+					term: "PaddedShort",
+					quickSummary: `${" ".repeat(100)}Concise mental cue.${" ".repeat(50)}`,
+				},
+			],
+		}),
+		10,
+	)!;
+	assert.equal(parsed.length, 4);
+	assert.ok(parsed[0]!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+	assert.equal(parsed[0]!.detail, overflowSummary);
+	assert.equal(parsed[1]!.detail, overflowSummary);
+	assert.equal(parsed[2]!.detail, "Explicit richer note.");
+	assert.equal(parsed[3]!.quickSummary, "Concise mental cue.");
+	assert.equal(parsed[3]!.detail, undefined);
+
+	// 3. captureSelection: online persists first.detail + "llm"; offline writes "seed" (upgradeable, never clobbers "user")
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		await store.upsert({
+			term: "UserLocked",
+			quickSummary: "Hand-edited summary.",
+			summaryOrigin: "user",
+		});
+
+		const session: ChatRecord = {
+			id: "chat-cap",
+			title: "Traffic",
+			createdAt: "2026-05-01T09:00:00.000Z",
+			updatedAt: "2026-05-01T09:05:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "What is Rab5?" },
+				{ id: "m1", role: "assistant", content: [{ type: "text", text: "Rab5 marks early endosomes." }] },
+			],
+		};
+		const learning: PluginLearningData = {
+			directory: dir,
+			listSessions: () => [],
+			getSession: (id) => (id === "chat-cap" ? session : null),
+			graph: () => ({ nodes: [] }),
+		};
+
+		// Offline captureSelection -> summaryOrigin: "seed", and does NOT overwrite UserLocked
+		const offlineCtrl = new AbortController();
+		const offlineExtractor = new GlossaryExtractor({
+			store,
+			learning,
+			inference: {
+				catalog: async () =>
+					makeCatalog({ providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: false }] }),
+				complete: async () => okJsonResponse({ entries: [] }),
+			},
+			signal: offlineCtrl.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		const offlineCap = await offlineExtractor.captureSelection({ text: "Rab5", chatId: "chat-cap" });
+		assert.equal(offlineCap.entry.summaryOrigin, "seed");
+
+		const offlineOnUser = await offlineExtractor.captureSelection({ text: "UserLocked", chatId: "chat-cap" });
+		assert.equal(offlineOnUser.entry.quickSummary, "Hand-edited summary.");
+		assert.equal(offlineOnUser.entry.summaryOrigin, "user");
+		offlineExtractor.dispose();
+
+		// Online captureSelection -> persists first.detail & sets summaryOrigin: "llm"; Stage 3 upgrades offline Rab5 "seed" -> "llm"
+		const onlineCtrl = new AbortController();
+		const onlineExtractor = new GlossaryExtractor({
+			store,
+			learning,
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async (req) => {
+					if (req.purpose === "user") {
+						return okJsonResponse({
+							entries: [
+								{
+									term: "Dynamin",
+									kind: "concept",
+									quickSummary: "GTPase scissor that pinches budding vesicles off the membrane.",
+									detail: "Forms a helical collar around clathrin-coated pit necks and hydrolyzes GTP.",
+								},
+							],
+						});
+					}
+					return okJsonResponse({
+						entries: [
+							{
+								term: "Rab5",
+								kind: "concept",
+								quickSummary: "Small GTPase tag identifying early endosomes for docking.",
+							},
+						],
+					});
+				},
+			},
+			signal: onlineCtrl.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		const onlineCap = await onlineExtractor.captureSelection({
+			text: "Dynamin",
+			chatId: "chat-cap",
+			courseTag: "Cell Biology",
+		});
+		assert.equal(onlineCap.entry.summaryOrigin, "llm");
+		assert.equal(onlineCap.entry.detailsByCourse.length, 1);
+		assert.equal(
+			onlineCap.entry.detailsByCourse[0]!.markdown,
+			"Forms a helical collar around clathrin-coated pit necks and hydrolyzes GTP.",
+		);
+
+		await onlineExtractor.runChatNow("chat-cap");
+		const rabUpgraded = store.get("rab5")!;
+		assert.equal(rabUpgraded.quickSummary, "Small GTPase tag identifying early endosomes for docking.");
+		assert.equal(rabUpgraded.summaryOrigin, "llm");
+		onlineExtractor.dispose();
+	});
+});
+
+test("Boundaries (119/120/121 + whitespace collapse) in parseExtractedEntriesJson & extractCleanLead + Unicode abbrev + proto safety", async () => {
+	// 1. parseExtractedEntriesJson exact 119 / 120 / 121 & whitespace-collapsing boundary
+	const s119 = "a".repeat(119);
+	const s120 = "b".repeat(120);
+	const s121 = "c".repeat(121);
+	const ws120Raw = `${"d".repeat(118)}   x`; // raw 122, normalized 120 -> NO offload
+	const ws121Raw = `${"e".repeat(119)}   x`; // raw 123, normalized 121 -> OFFLOAD normalized 121
+
+	const parsed = parseExtractedEntriesJson(
+		JSON.stringify({
+			entries: [
+				{ term: "Len119", quickSummary: s119 },
+				{ term: "Len120", quickSummary: s120 },
+				{ term: "Len121", quickSummary: s121 },
+				{ term: "Ws120", quickSummary: ws120Raw },
+				{ term: "Ws121", quickSummary: ws121Raw },
+			],
+		}),
+		10,
+	)!;
+	assert.equal(parsed.length, 5);
+	assert.equal(parsed[0]!.quickSummary, s119);
+	assert.equal(parsed[0]!.detail, undefined);
+	assert.equal(parsed[1]!.quickSummary, s120);
+	assert.equal(parsed[1]!.detail, undefined);
+	assert.ok(parsed[2]!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+	assert.equal(parsed[2]!.detail, s121);
+	assert.equal(parsed[3]!.quickSummary, `${"d".repeat(118)} x`);
+	assert.equal(parsed[3]!.detail, undefined);
+	assert.ok(parsed[4]!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+	assert.equal(parsed[4]!.detail, `${"e".repeat(119)} x`);
+
+	// 2. extractCleanLead exact 120 / 121 boundaries + Unicode accented abbreviations ("e.g. \u00e1b\u00e9c\u00e9", "pl. \u00e1llati")
+	const exactSentence120 = `${"a".repeat(119)}. ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(exactSentence120, 120), `${"a".repeat(119)}.`);
+	const sentence121 = `${"a".repeat(120)}. ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(sentence121, 120), null);
+	const exactSemicolon120 = `${"a".repeat(120)}; ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(exactSemicolon120, 120), "a".repeat(120));
+
+	const abeceText =
+		"Labels mark subsets, e.g. \u00e1b\u00e9c\u00e9 sorrendben haladva. Additional explanatory details pushing the complete paragraph well past one hundred twenty characters.";
+	assert.ok(abeceText.length > 120);
+	assert.equal(
+		extractCleanLead(abeceText, 120),
+		"Labels mark subsets, e.g. \u00e1b\u00e9c\u00e9 sorrendben haladva.",
+	);
+
+	const allatiText =
+		"Membrane vesicles, pl. \u00e1llati sejtekben is jelen vannak. Secondary explanatory paragraph extending well beyond the one hundred twenty character flash limit.";
+	assert.ok(allatiText.length > 120);
+	assert.equal(
+		extractCleanLead(allatiText, 120),
+		"Membrane vesicles, pl. \u00e1llati sejtekben is jelen vannak.",
+	);
+
+	// 3. Prototype-pollution names in seedFromGraph never pollute Object.prototype
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		const learning: PluginLearningData = {
+			directory: dir,
+			listSessions: () => [],
+			getSession: () => null,
+			graph: () => ({
+				nodes: [
+					{
+						id: "p1",
+						name: "__proto__",
+						statement: "Prototype key safety check.",
+						aliases: ["constructor", "toString"],
+						createdAt: "2026-01-01T00:00:00.000Z",
+						provenance: [],
+					},
+					{
+						id: "p2",
+						name: "constructor",
+						statement: "Constructor key safety check.",
+						aliases: [],
+						createdAt: "2026-01-01T00:00:00.000Z",
+						provenance: [],
+					},
+				],
+			}),
+		};
+		await seedFromGraph(store, learning);
+		assert.equal(({} as Record<string, unknown>).quickSummary, undefined);
+		assert.equal(store.get("__proto__"), null);
+		assert.equal(store.get("constructor"), null);
 	});
 });
