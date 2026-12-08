@@ -237,8 +237,12 @@ function insertStrictTerm(root: StrictTrieNode, term: string, slug: string, isCa
 }
 
 function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string, isCanonical: boolean): void {
-	const tokens = tokenizeRaw(rawTerm);
+	const trimmed = rawTerm.trim();
+	const tokens = tokenizeRaw(trimmed);
 	if (tokens.length === 0) return;
+	// Reject terms where leading/trailing non-word symbols (e.g. "+ side", "- end", "$+$ end")
+	// would be stripped by tokenization and collapse into an unrelated bare word.
+	if (tokens[0]!.start !== 0 || tokens[tokens.length - 1]!.end !== trimmed.length) return;
 	// Reject terms with unsupported internal punctuation separators (e.g. "foo. bar").
 	for (let i = 1; i < tokens.length; i++) {
 		const sep = tokens[i]!.sepBefore;

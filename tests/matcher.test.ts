@@ -498,3 +498,61 @@ test("benchmark: 1,000-entry Trie matches 2,000-char messages in < 2ms/msg", () 
 	);
 	console.log(`[bench] 1000-entry matcher avg: ${avgMs.toFixed(3)} ms/msg (${message.length} chars, ${totalSpans / iterations} spans/msg)`);
 });
+
+test("leading/trailing stripped symbols in aliases never collapse into unrelated bare words", () => {
+	const entries: MatchableEntry[] = [
+		{
+			slug: "plus-end",
+			term: "+ end",
+			aliases: ["+ side", "+ border", "+-end", "$+$ end", "border-"],
+		},
+		{
+			slug: "minus-end",
+			term: "\u2212 end",
+			aliases: ["- end", "-side", "\u2212 border"],
+		},
+		{
+			slug: "ca2-ion",
+			term: "Ca2+",
+		},
+		{
+			slug: "ca2-channels",
+			term: "Ca2+ channels",
+		},
+		{
+			slug: "g1-s",
+			term: "G1/S",
+		},
+		{
+			slug: "v-snare",
+			term: "v-SNARE",
+		},
+		{
+			slug: "beta-tubulin",
+			term: "\u03b2-tubulin",
+		},
+		{
+			slug: "phagocytosis",
+			term: "Phagocytosis",
+		},
+	];
+
+	const matcher = createGlossaryMatcher(entries);
+
+	// Bare words and >=5-char inflected/suffixed forms MUST NOT match symbol-prefixed/suffixed aliases
+	assert.deepEqual(matcher.matchText("located on the inner side and outer sides of the membrane"), []);
+	assert.deepEqual(matcher.matchText("located on the inner border and outer borders of the membrane"), []);
+	assert.deepEqual(matcher.matchText("near the plain end and ending of the filament"), []);
+
+	// Legitimate symbol/formula/hyphen/Greek/folded terms continue matching identically
+	const validText = "Ca2+ flows via Ca2+ channels at G1/S while v-SNARE, \u03b2-tubulin, and phagocytosis act.";
+	const hits = matcher.matchText(validText).map((r) => ({ key: r.key, text: validText.slice(r.start, r.end) }));
+	assert.deepEqual(hits, [
+		{ key: "ca2-ion", text: "Ca2+" },
+		{ key: "ca2-channels", text: "Ca2+ channels" },
+		{ key: "g1-s", text: "G1/S" },
+		{ key: "v-snare", text: "v-SNARE" },
+		{ key: "beta-tubulin", text: "\u03b2-tubulin" },
+		{ key: "phagocytosis", text: "phagocytosis" },
+	]);
+});
