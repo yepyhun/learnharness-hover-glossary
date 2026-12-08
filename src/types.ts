@@ -9,7 +9,7 @@ export const GLOSSARY_STORE_VERSION = 1 as const;
 export const GLOSSARY_UPDATED_TOPIC = "glossary.updated";
 
 export const MAX_TERM_LEN = 120;
-export const MAX_QUICK_SUMMARY_LEN = 140;
+export const MAX_QUICK_SUMMARY_LEN = 180;
 export const MAX_LOCALE_LABEL_LEN = 120;
 export const MAX_DETAIL_MARKDOWN_LEN = 2000;
 export const MAX_COURSE_TAG_LEN = 80;

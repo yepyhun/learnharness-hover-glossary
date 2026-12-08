@@ -523,9 +523,9 @@ test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, a
 		});
 
 		const longStatement =
-			"Acidic organelle digesting cellular waste. Contains over 50 hydrolytic enzymes active at pH 4.8 and receives M6P-tagged cargo from the trans-Golgi network.";
+			"Acidic organelle digesting cellular waste. Contains over 50 hydrolytic enzymes active at pH 4.8 and receives M6P-tagged cargo from the trans-Golgi network across cellular recycling pathways.";
 		const runOnStatement =
-			"A very long textbook proposition without any clean sentence boundary or semicolon inside the first one hundred twenty characters so Stage 1 skips it cleanly";
+			"A very long textbook proposition without any clean sentence boundary or semicolon inside the first one hundred eighty characters so Stage 1 seeding skips this run-on entry cleanly without ellipsis";
 
 		const graphSnapshot: GraphSnapshot = {
 			nodes: [
@@ -590,7 +590,7 @@ test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, a
 		assert.equal(lysoSeeded.detailsByCourse[0]!.markdown, longStatement);
 		assert.equal(store.get("runonnode"), null);
 
-		// Short graph statement (<= 140 chars) MUST also populate detailsByCourse (never leave detail view empty!)
+		// Short graph statement (<= 180 chars) MUST also populate detailsByCourse (never leave detail view empty!)
 		const shortStatement = "Double-membrane organelle generating ATP via oxidative phosphorylation.";
 		assert.ok(shortStatement.length <= MAX_QUICK_SUMMARY_LEN);
 		const shortLearning: PluginLearningData = {
@@ -615,7 +615,7 @@ test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, a
 		const mitoSeeded = store.get("mitochondrion")!;
 		assert.equal(mitoSeeded.quickSummary, shortStatement);
 		assert.equal(mitoSeeded.summaryOrigin, "seed");
-		assert.equal(mitoSeeded.detailsByCourse.length, 1, "short <=140 graph statement must populate detailsByCourse");
+		assert.equal(mitoSeeded.detailsByCourse.length, 1, "short <=180 graph statement must populate detailsByCourse");
 		assert.equal(mitoSeeded.detailsByCourse[0]!.courseTag, "Knowledge Graph");
 		assert.equal(mitoSeeded.detailsByCourse[0]!.markdown, shortStatement);
 
@@ -666,8 +666,8 @@ test("Stage 1 (W-3) pre-filter alias gate, detail offload, summaryOrigin seed, a
 	});
 });
 
-test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection detail & offline seed upgrade, prompt <= 140", async () => {
-	// 1. Prompt schema & two-tier hover/detail guidance check
+test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection detail & offline seed upgrade, prompt <= 180", async () => {
+	// 1. Prompt schema & two-tier hover/detail + acronym-expansion guidance check
 	const deltaPrompt = buildSystemPrompt("delta", 12);
 	const preseedPrompt = buildSystemPrompt("preseed", 15);
 	const selectionPrompt = buildSystemPrompt("selection", 1);
@@ -681,6 +681,9 @@ test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection de
 		assert.match(prompt, /standalone canonical/i);
 		assert.match(prompt, /tautolog/i);
 		assert.match(prompt, /single-turn incidental/i);
+		assert.match(prompt, /acronyms or abbreviations/i);
+		assert.match(prompt, /expanding what the letters stand for/i);
+		assert.match(prompt, /aim for <= 140 chars on regular terms/i);
 		assert.match(prompt, /always include detail/i);
 		assert.match(prompt, /expand on quickSummary rather than repeating it/i);
 		assert.equal(prompt.includes("optional richer markdown note"), false, "detail must not be marked optional in JSON schema");
@@ -688,7 +691,7 @@ test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection de
 
 	// 2. parseExtractedEntriesJson overflow -> detail offload (whitespace-normalized)
 	const overflowSummary =
-		"Long LLM explanation exceeding one hundred forty characters that should be preserved cleanly in detail before clamping quickSummary to the hover essence limit.";
+		"Long LLM explanation exceeding one hundred eighty characters so the complete scientific text is preserved cleanly inside detail before clamping quickSummary down to the hover limit.";
 	assert.ok(overflowSummary.length > MAX_QUICK_SUMMARY_LEN);
 
 	const parsed = parseExtractedEntriesJson(
@@ -819,59 +822,60 @@ test("D-7 (B-2): parseExtractedEntriesJson overflow offload, captureSelection de
 	});
 });
 
-test("Boundaries (139/140/141 + whitespace collapse) in parseExtractedEntriesJson & extractCleanLead + Unicode abbrev + proto safety", async () => {
-	// 1. parseExtractedEntriesJson exact 139 / 140 / 141 & whitespace-collapsing boundary
-	const s139 = "a".repeat(139);
-	const s140 = "b".repeat(140);
-	const s141 = "c".repeat(141);
-	const ws140Raw = `${"d".repeat(138)}   x`; // raw 142, normalized 140 -> NO offload
-	const ws141Raw = `${"e".repeat(139)}   x`; // raw 143, normalized 141 -> OFFLOAD normalized 141
+test("Boundaries (179/180/181 + whitespace collapse) in parseExtractedEntriesJson & extractCleanLead + Unicode abbrev + proto safety", async () => {
+	// 1. parseExtractedEntriesJson exact 179 / 180 / 181 & whitespace-collapsing boundary (SSOT: MAX_QUICK_SUMMARY_LEN)
+	assert.equal(MAX_QUICK_SUMMARY_LEN, 180);
+	const s179 = "a".repeat(MAX_QUICK_SUMMARY_LEN - 1);
+	const s180 = "b".repeat(MAX_QUICK_SUMMARY_LEN);
+	const s181 = "c".repeat(MAX_QUICK_SUMMARY_LEN + 1);
+	const ws180Raw = `${"d".repeat(MAX_QUICK_SUMMARY_LEN - 2)}   x`; // raw 182, normalized 180 -> NO offload
+	const ws181Raw = `${"e".repeat(MAX_QUICK_SUMMARY_LEN - 1)}   x`; // raw 183, normalized 181 -> OFFLOAD normalized 181
 
 	const parsed = parseExtractedEntriesJson(
 		JSON.stringify({
 			entries: [
-				{ term: "Len139", quickSummary: s139 },
-				{ term: "Len140", quickSummary: s140 },
-				{ term: "Len141", quickSummary: s141 },
-				{ term: "Ws140", quickSummary: ws140Raw },
-				{ term: "Ws141", quickSummary: ws141Raw },
+				{ term: "Len179", quickSummary: s179 },
+				{ term: "Len180", quickSummary: s180 },
+				{ term: "Len181", quickSummary: s181 },
+				{ term: "Ws180", quickSummary: ws180Raw },
+				{ term: "Ws181", quickSummary: ws181Raw },
 			],
 		}),
 		10,
 	)!;
 	assert.equal(parsed.length, 5);
-	assert.equal(parsed[0]!.quickSummary, s139);
+	assert.equal(parsed[0]!.quickSummary, s179);
 	assert.equal(parsed[0]!.detail, undefined);
-	assert.equal(parsed[1]!.quickSummary, s140);
+	assert.equal(parsed[1]!.quickSummary, s180);
 	assert.equal(parsed[1]!.detail, undefined);
 	assert.ok(parsed[2]!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-	assert.equal(parsed[2]!.detail, s141);
-	assert.equal(parsed[3]!.quickSummary, `${"d".repeat(138)} x`);
+	assert.equal(parsed[2]!.detail, s181);
+	assert.equal(parsed[3]!.quickSummary, `${"d".repeat(MAX_QUICK_SUMMARY_LEN - 2)} x`);
 	assert.equal(parsed[3]!.detail, undefined);
 	assert.ok(parsed[4]!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-	assert.equal(parsed[4]!.detail, `${"e".repeat(139)} x`);
+	assert.equal(parsed[4]!.detail, `${"e".repeat(MAX_QUICK_SUMMARY_LEN - 1)} x`);
 
-	// 2. extractCleanLead exact 140 / 141 boundaries + Unicode accented abbreviations ("e.g. \u00e1b\u00e9c\u00e9", "pl. \u00e1llati")
-	const exactSentence140 = `${"a".repeat(139)}. ${"z".repeat(40)}`;
-	assert.equal(extractCleanLead(exactSentence140, 140), `${"a".repeat(139)}.`);
-	const sentence141 = `${"a".repeat(140)}. ${"z".repeat(40)}`;
-	assert.equal(extractCleanLead(sentence141, 140), null);
-	const exactSemicolon140 = `${"a".repeat(140)}; ${"z".repeat(40)}`;
-	assert.equal(extractCleanLead(exactSemicolon140, 140), "a".repeat(140));
+	// 2. extractCleanLead exact 180 / 181 boundaries + Unicode accented abbreviations ("e.g. \u00e1b\u00e9c\u00e9", "pl. \u00e1llati")
+	const exactSentence180 = `${"a".repeat(MAX_QUICK_SUMMARY_LEN - 1)}. ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(exactSentence180, MAX_QUICK_SUMMARY_LEN), `${"a".repeat(MAX_QUICK_SUMMARY_LEN - 1)}.`);
+	const sentence181 = `${"a".repeat(MAX_QUICK_SUMMARY_LEN)}. ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(sentence181, MAX_QUICK_SUMMARY_LEN), null);
+	const exactSemicolon180 = `${"a".repeat(MAX_QUICK_SUMMARY_LEN)}; ${"z".repeat(40)}`;
+	assert.equal(extractCleanLead(exactSemicolon180, MAX_QUICK_SUMMARY_LEN), "a".repeat(MAX_QUICK_SUMMARY_LEN));
 
 	const abeceText =
-		"Labels mark subsets, e.g. \u00e1b\u00e9c\u00e9 sorrendben haladva. Additional explanatory details pushing the complete paragraph well past one hundred forty characters.";
-	assert.ok(abeceText.length > 140);
+		"Labels mark subsets, e.g. \u00e1b\u00e9c\u00e9 sorrendben haladva. Additional explanatory details and extended biological notes pushing the complete paragraph well past one hundred eighty characters.";
+	assert.ok(abeceText.length > MAX_QUICK_SUMMARY_LEN);
 	assert.equal(
-		extractCleanLead(abeceText, 140),
+		extractCleanLead(abeceText, MAX_QUICK_SUMMARY_LEN),
 		"Labels mark subsets, e.g. \u00e1b\u00e9c\u00e9 sorrendben haladva.",
 	);
 
 	const allatiText =
-		"Membrane vesicles, pl. \u00e1llati sejtekben is jelen vannak. Secondary explanatory paragraph extending well beyond the one hundred forty character hover limit.";
-	assert.ok(allatiText.length > 140);
+		"Membrane vesicles, pl. \u00e1llati sejtekben is jelen vannak. Secondary explanatory paragraph with detailed sorting mechanisms extending well beyond the one hundred eighty character hover limit.";
+	assert.ok(allatiText.length > MAX_QUICK_SUMMARY_LEN);
 	assert.equal(
-		extractCleanLead(allatiText, 140),
+		extractCleanLead(allatiText, MAX_QUICK_SUMMARY_LEN),
 		"Membrane vesicles, pl. \u00e1llati sejtekben is jelen vannak.",
 	);
 

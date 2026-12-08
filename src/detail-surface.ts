@@ -611,7 +611,7 @@ function renderEditForm(
 	kindWrap.appendChild(kindSelect);
 	form.appendChild(kindWrap);
 
-	// Quick summary with live N/140 tabular counter
+	// Quick summary with live N/180 tabular counter
 	const summaryWrap = document.createElement("div");
 	summaryWrap.className = "cg-field";
 	const summaryLabel = document.createElement("label");

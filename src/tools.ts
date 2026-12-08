@@ -39,7 +39,7 @@ const UPSERT_SCHEMA = {
 		},
 		quickSummary: {
 			type: "string",
-			description: `Standalone canonical hover essence stating what the concept physically or functionally IS (structure, mechanism, or defining criterion) and its core role in clear language with essential domain terms (<= ${MAX_QUICK_SUMMARY_LEN} chars). Never write circular tautologies or single-turn incidental framing; put turn-specific analogies or parallels in detail.`,
+			description: `Standalone canonical hover essence stating what the concept physically or functionally IS (structure, mechanism, or defining criterion) and its core role in clear language with essential domain terms (aim for <= 140 chars on regular terms; <= ${MAX_QUICK_SUMMARY_LEN} chars max). For acronyms or abbreviations, start by expanding what the letters stand for (plus the learner's language equivalent if different) before the concise essence. Never write circular tautologies or single-turn incidental framing; put turn-specific analogies or parallels in detail.`,
 		},
 		aliases: {
 			type: "array",

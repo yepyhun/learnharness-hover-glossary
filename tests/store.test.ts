@@ -20,8 +20,8 @@ function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 		});
 }
 
-test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 140 clamp", async () => {
-	assert.equal(MAX_QUICK_SUMMARY_LEN, 140);
+test("cold start, atomic write + .bak, reload round-trip, quickSummary <= 180 clamp", async () => {
+	assert.equal(MAX_QUICK_SUMMARY_LEN, 180);
 	await withTempDir(async (dir) => {
 		const store = new GlossaryStore(dir);
 		store.load();
@@ -526,11 +526,11 @@ test("D-5 (B-1): summaryOrigin monotonic guard, seed upgrades, fail-closed valid
 	});
 });
 
-test("W-1: legacy persisted quickSummary > 140 preserves full text in detailsByCourse General on load", async () => {
+test("W-1: legacy persisted quickSummary > 180 preserves full text in detailsByCourse General on load", async () => {
 	await withTempDir(async (dir) => {
 		const longLegacyText =
-			"Legacy persisted summary exceeding the 140-character hover cap so upgrading learners never silently lose the tail of their older notes when loading the glossary store.";
-		assert.ok(longLegacyText.length > 140);
+			"Legacy persisted summary exceeding the 180-character hover cap so upgrading learners never silently lose the tail of their older explanatory notes when loading the persisted glossary store from disk.";
+		assert.ok(longLegacyText.length > MAX_QUICK_SUMMARY_LEN);
 
 		const raw = JSON.stringify({
 			version: 1,
@@ -685,13 +685,14 @@ test("Property: full 24-cell monotonic summaryOrigin truth table (existing x inc
 	});
 });
 
-test("Boundaries (139/140/141 + whitespace collapse) and prototype-pollution strings in summaryOrigin/load", async () => {
+test("Boundaries (179/180/181 + whitespace collapse) and prototype-pollution strings in summaryOrigin/load", async () => {
 	await withTempDir(async (dir) => {
-		const s139 = "a".repeat(139);
-		const s140 = "b".repeat(140);
-		const s141 = "c".repeat(141);
-		const wsCollapsesTo140 = `${"d".repeat(138)}   x`; // raw 142, normalized 140
-		const wsCollapsesTo141 = `${"e".repeat(139)}   x`; // raw 143, normalized 141
+		assert.equal(MAX_QUICK_SUMMARY_LEN, 180);
+		const s179 = "a".repeat(MAX_QUICK_SUMMARY_LEN - 1);
+		const s180 = "b".repeat(MAX_QUICK_SUMMARY_LEN);
+		const s181 = "c".repeat(MAX_QUICK_SUMMARY_LEN + 1);
+		const wsCollapsesTo180 = `${"d".repeat(MAX_QUICK_SUMMARY_LEN - 2)}   x`; // raw 182, normalized 180
+		const wsCollapsesTo181 = `${"e".repeat(MAX_QUICK_SUMMARY_LEN - 1)}   x`; // raw 183, normalized 181
 
 		const makeEntry = (slug: string, quickSummary: string, summaryOrigin?: unknown) => ({
 			slug,
@@ -711,11 +712,11 @@ test("Boundaries (139/140/141 + whitespace collapse) and prototype-pollution str
 		const raw = JSON.stringify({
 			version: 1,
 			entries: {
-				b139: makeEntry("b139", s139),
-				b140: makeEntry("b140", s140),
-				b141: makeEntry("b141", s141),
-				ws140: makeEntry("ws140", wsCollapsesTo140),
-				ws141: makeEntry("ws141", wsCollapsesTo141),
+				b179: makeEntry("b179", s179),
+				b180: makeEntry("b180", s180),
+				b181: makeEntry("b181", s181),
+				ws180: makeEntry("ws180", wsCollapsesTo180),
+				ws181: makeEntry("ws181", wsCollapsesTo181),
 				"proto-origin": makeEntry("proto-origin", "Valid summary.", "__proto__"),
 				"ctor-origin": makeEntry("ctor-origin", "Valid summary.", "constructor"),
 				"tostr-origin": makeEntry("tostr-origin", "Valid summary.", "toString"),
@@ -728,24 +729,24 @@ test("Boundaries (139/140/141 + whitespace collapse) and prototype-pollution str
 		const store = new GlossaryStore(dir);
 		store.load();
 
-		// 139 and 140: NO offload
-		assert.equal(store.get("b139")!.quickSummary, s139);
-		assert.equal(store.get("b139")!.detailsByCourse.length, 0);
-		assert.equal(store.get("b140")!.quickSummary, s140);
-		assert.equal(store.get("b140")!.detailsByCourse.length, 0);
+		// 179 and 180: NO offload
+		assert.equal(store.get("b179")!.quickSummary, s179);
+		assert.equal(store.get("b179")!.detailsByCourse.length, 0);
+		assert.equal(store.get("b180")!.quickSummary, s180);
+		assert.equal(store.get("b180")!.detailsByCourse.length, 0);
 
-		// 141: offloads full 141 chars to General and clamps quickSummary <= 140
-		assert.ok(store.get("b141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("b141")!.detailsByCourse.length, 1);
-		assert.equal(store.get("b141")!.detailsByCourse[0]!.courseTag, "General");
-		assert.equal(store.get("b141")!.detailsByCourse[0]!.markdown, s141);
+		// 181: offloads full 181 chars to General and clamps quickSummary <= 180
+		assert.ok(store.get("b181")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("b181")!.detailsByCourse.length, 1);
+		assert.equal(store.get("b181")!.detailsByCourse[0]!.courseTag, "General");
+		assert.equal(store.get("b181")!.detailsByCourse[0]!.markdown, s181);
 
-		// Whitespace-collapsing boundary: 140 -> no offload, 141 -> offload normalized 141
-		assert.equal(store.get("ws140")!.quickSummary, `${"d".repeat(138)} x`);
-		assert.equal(store.get("ws140")!.detailsByCourse.length, 0);
-		assert.ok(store.get("ws141")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
-		assert.equal(store.get("ws141")!.detailsByCourse.length, 1);
-		assert.equal(store.get("ws141")!.detailsByCourse[0]!.markdown, `${"e".repeat(139)} x`);
+		// Whitespace-collapsing boundary: 180 -> no offload, 181 -> offload normalized 181
+		assert.equal(store.get("ws180")!.quickSummary, `${"d".repeat(MAX_QUICK_SUMMARY_LEN - 2)} x`);
+		assert.equal(store.get("ws180")!.detailsByCourse.length, 0);
+		assert.ok(store.get("ws181")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
+		assert.equal(store.get("ws181")!.detailsByCourse.length, 1);
+		assert.equal(store.get("ws181")!.detailsByCourse[0]!.markdown, `${"e".repeat(MAX_QUICK_SUMMARY_LEN - 1)} x`);
 
 		// Prototype-pollution summaryOrigin values sanitize to undefined on load and reject in upsert()
 		for (const slug of ["proto-origin", "ctor-origin", "tostr-origin"]) {

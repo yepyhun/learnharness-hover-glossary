@@ -712,16 +712,16 @@ test("BLOCKER #1 regression: createNew ('+ Add concept') transitions to detail v
 	});
 });
 
-test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback, Detail Drawer two-tier separation, and edit form N/140 + summaryOrigin user", async () => {
-	// 1. CSS rules for comfortable 320px tooltip, 5-line clamp, and distinct Summary vs Detailed Notes sections
+test("D-8: tooltip 320px width + 6-line summary clamp, positionTooltip fallback, Detail Drawer two-tier separation, and edit form N/180 + summaryOrigin user", async () => {
+	// 1. CSS rules for comfortable 320px tooltip, 6-line clamp, and distinct Summary vs Detailed Notes sections
 	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
 	const tooltipBlock = /\.cg-tooltip\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
 	assert.ok(tooltipBlock.includes("min(320px, calc(100vw - 16px))"), ".cg-tooltip must clamp max-width to 320px");
 	assert.ok(tooltipBlock.includes("padding: 9px 12px"), ".cg-tooltip must use 9px 12px padding");
 
 	const summaryBlock = /\.cg-tooltip-summary\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
-	assert.ok(summaryBlock.includes("-webkit-line-clamp: 5"), ".cg-tooltip-summary must set -webkit-line-clamp: 5");
-	assert.ok(summaryBlock.includes("line-clamp: 5"), ".cg-tooltip-summary must set line-clamp: 5");
+	assert.ok(summaryBlock.includes("-webkit-line-clamp: 6"), ".cg-tooltip-summary must set -webkit-line-clamp: 6");
+	assert.ok(summaryBlock.includes("line-clamp: 6"), ".cg-tooltip-summary must set line-clamp: 6");
 	assert.ok(summaryBlock.includes("overflow: hidden"), ".cg-tooltip-summary must set overflow: hidden");
 	assert.ok(summaryBlock.includes("overflow-wrap: anywhere"), ".cg-tooltip-summary must keep overflow-wrap: anywhere");
 
@@ -730,7 +730,7 @@ test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback,
 		"styles must visually distinguish .cg-surface-section--summary",
 	);
 
-	// 2. Runtime DOM test: positionTooltip uses 320px fallback width on narrow 400px viewport, Detail Drawer separates Summary vs Detailed Notes, & edit form submits N/140 + summaryOrigin: "user"
+	// 2. Runtime DOM test: positionTooltip uses 320px fallback width on narrow 400px viewport, Detail Drawer separates Summary vs Detailed Notes, & edit form submits N/180 + summaryOrigin: "user"
 	await withDom(async (dom) => {
 		Object.defineProperty(dom.window, "innerWidth", { value: 400, configurable: true });
 		const host = createMockFrontendHost({
@@ -838,7 +838,7 @@ test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback,
 		assert.ok(detailsSec.classList.contains("cg-surface-section--details"));
 		assert.equal(detailsSec.querySelector(".cg-surface-section-title")?.textContent, "Detailed Notes");
 
-		// Edit form: maxLength === 140, live N/140 counter, submits summaryOrigin: "user"
+		// Edit form: maxLength === 180, live N/180 counter, submits summaryOrigin: "user"
 		const container = document.createElement("div");
 		document.body.appendChild(container);
 		const mountCtrl = new AbortController();
@@ -849,14 +849,14 @@ test("D-8: tooltip 320px width + 5-line summary clamp, positionTooltip fallback,
 		const form = host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement;
 		const summaryArea = form.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement;
 		const counter = form.querySelector(".cg-tabular") as HTMLElement;
-		assert.equal(MAX_QUICK_SUMMARY_LEN, 140);
-		assert.equal(summaryArea.maxLength, 140);
-		assert.equal(counter.textContent, "0/140");
+		assert.equal(MAX_QUICK_SUMMARY_LEN, 180);
+		assert.equal(summaryArea.maxLength, MAX_QUICK_SUMMARY_LEN);
+		assert.equal(counter.textContent, `0/${MAX_QUICK_SUMMARY_LEN}`);
 
 		(form.querySelector('input[name="term"]') as HTMLInputElement).value = "KDEL";
 		summaryArea.value = "ER return tag.";
 		summaryArea.dispatchEvent(new Event("input"));
-		assert.equal(counter.textContent, "14/140");
+		assert.equal(counter.textContent, `14/${MAX_QUICK_SUMMARY_LEN}`);
 
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await new Promise((r) => setTimeout(r, 20));
