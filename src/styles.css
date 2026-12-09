@@ -3,19 +3,11 @@
 /* ─── Inline Decorator Span ─────────────────────────────────────────────────── */
 
 .lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"] {
-	text-decoration-line: underline;
-	text-decoration-style: dotted;
-	text-decoration-thickness: 1.5px;
-	text-underline-offset: 3px;
-	text-decoration-color: color-mix(in srgb, var(--lh-accent, #3b82f6) 55%, transparent);
+	--lh-decorator-underline-style: dotted;
+	--lh-decorator-underline-thickness: 1.5px;
+	--lh-decorator-underline-color: color-mix(in srgb, var(--lh-accent, var(--primary, #3b82f6)) 55%, transparent);
+	--lh-decorator-underline-hover-color: var(--lh-accent, var(--primary, #3b82f6));
 	cursor: help;
-	border-radius: 2px;
-	transition: color 120ms ease, text-decoration-color 120ms ease;
-}
-
-.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"]:focus-visible {
-	outline: 2px solid var(--lh-accent, #3b82f6);
-	outline-offset: 2px;
 }
 
 /* ─── Portaled Hover Tooltip (z-index: 80) ──────────────────────────────────── */
@@ -166,10 +158,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-	.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"]:hover {
-		text-decoration-color: var(--lh-accent, #3b82f6);
-	}
-
 	.cg-btn:hover {
 		background: var(--accent, rgba(128, 128, 128, 0.12));
 	}
@@ -576,10 +564,6 @@
 /* ─── Reduced Motion & Instant Warm-Open Cascade Order (Rev 3 §7) ──────────── */
 
 @media (prefers-reduced-motion: reduce) {
-	.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"] {
-		transition: none;
-	}
-
 	.cg-tooltip {
 		transform: none;
 		transition: opacity 120ms ease;

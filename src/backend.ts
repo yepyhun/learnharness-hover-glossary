@@ -46,17 +46,31 @@ export async function activate(
 	ctx: PluginBackendContext,
 	options: ActivateBackendOptions = {},
 ): Promise<() => void> {
-	const store = new GlossaryStore(ctx.dataDirectory, { now: options.now });
-	store.load();
-
+	let store!: GlossaryStore;
+	let syncingForEmit = false;
 	const emitUpdated = () => {
-		if (ctx.signal.aborted) return;
+		if (ctx.signal.aborted || syncingForEmit) return;
+		let count: number;
+		let revision: number;
+		try {
+			syncingForEmit = true;
+			count = store.count;
+			revision = store.revision;
+		} finally {
+			syncingForEmit = false;
+		}
 		const payload: GlossaryUpdatedEvent = {
-			revision: store.revision,
-			count: store.count,
+			revision,
+			count,
 		};
 		ctx.events.emit(GLOSSARY_UPDATED_TOPIC, payload);
 	};
+
+	store = new GlossaryStore(ctx.dataDirectory, {
+		now: options.now,
+		onExternalReload: emitUpdated,
+	});
+	store.load();
 
 	// Stage 1: zero-LLM idempotent seed from graph nodes
 	const seeded = await seedFromGraph(store, ctx.learning, ctx.signal);
@@ -82,10 +96,11 @@ export async function activate(
 	// Read-only index RPC
 	unregisters.push(
 		ctx.handle("glossary.index", (): GlossaryIndexResponse => {
+			const entries = store.listIndex({ notify: false });
 			const labels = loadLocaleOverrides(ctx.dataDirectory);
 			return {
 				revision: store.revision,
-				entries: store.listIndex(),
+				entries,
 				...(labels ? { labels } : {}),
 				...(store.loadError ? { loadError: store.loadError } : {}),
 			};

@@ -834,3 +834,409 @@ test("loadLocaleOverrides loads known keys, clamps to MAX_LOCALE_LABEL_LEN, and 
 		}
 	});
 });
+
+function atomicWriteJson(targetPath: string, data: unknown): void {
+	const tmp = `${targetPath}.ext.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+	fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+	fs.renameSync(tmp, targetPath);
+}
+
+test("P1-G2: external atomic swap guard across cold-start, steady-state, .bak recovery, corrupt+no-.bak, and fail-closed deletion/corruption", async () => {
+	await withTempDir(async (dir) => {
+		// 1. Cold-start empty dir (MISSING_FINGERPRINT): externally created glossary.json is adopted, never clobbered
+		const coldDir = path.join(dir, "cold");
+		const coldStore = new GlossaryStore(coldDir);
+		coldStore.load();
+		assert.equal(coldStore.count, 0);
+
+		atomicWriteJson(coldStore.filePath, {
+			version: 1,
+			entries: {
+				"external-cold": {
+					slug: "external-cold",
+					term: "ExternalCold",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Written externally after cold start.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-06-01T00:00:00.000Z",
+					updatedAt: "2026-06-01T00:00:00.000Z",
+				},
+			},
+			watermarks: {
+				chatMessages: { "chat-ext": 4 },
+				sideChatMessages: { "chat-ext:s1": 2 },
+				seededChats: { "chat-ext": "2026-06-01T00:00:00.000Z" },
+			},
+		});
+
+		assert.equal(coldStore.count, 1, "count getter must detect externally created glossary.json after cold start");
+		assert.equal(coldStore.get("external-cold")?.term, "ExternalCold");
+		assert.equal(coldStore.isChatSeeded("chat-ext"), true);
+		assert.equal(coldStore.getChatMessageWatermark("chat-ext"), 4);
+		assert.equal(coldStore.getSideChatWatermark("chat-ext", "s1"), 2);
+		assert.equal(coldStore.getWatermarks().chatMessages["chat-ext"], 4);
+
+		// Writing a local entry after cold-start external creation must preserve external-cold
+		const coldDir2 = path.join(dir, "cold-write");
+		const coldStore2 = new GlossaryStore(coldDir2);
+		coldStore2.load();
+		atomicWriteJson(coldStore2.filePath, {
+			version: 1,
+			entries: {
+				"external-only": {
+					slug: "external-only",
+					term: "ExternalOnly",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Must survive subsequent local upsert.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-06-01T00:00:00.000Z",
+					updatedAt: "2026-06-01T00:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		});
+		await coldStore2.upsert({ term: "LocalTerm", quickSummary: "Local addition." });
+		const diskAfterColdWrite = JSON.parse(fs.readFileSync(coldStore2.filePath, "utf8")) as {
+			entries: Record<string, unknown>;
+		};
+		assert.ok(diskAfterColdWrite.entries["external-only"], "local write after cold start must NOT clobber external file");
+		assert.ok(diskAfterColdWrite.entries["localterm"]);
+
+		// 2. Steady-state external atomic swap followed by recordLookup preserves swap AND persists lookupCount+1
+		const swapDir = path.join(dir, "swap");
+		let clock = Date.parse("2026-06-01T10:00:00.000Z");
+		const swapStore = new GlossaryStore(swapDir, { now: () => clock });
+		swapStore.load();
+		await swapStore.upsert({ term: "COPI", quickSummary: "Retrograde coat." });
+		await swapStore.upsert({ slug: "tnf-alfa", term: "TNF-alfa", quickSummary: "Pro-inflammatory cytokine." });
+		await swapStore.upsert({ slug: "tnf-dup", term: "TNF", quickSummary: "Duplicate TNF entry." });
+
+		const rawSwap = JSON.parse(fs.readFileSync(swapStore.filePath, "utf8")) as {
+			version: number;
+			entries: Record<string, { aliases: string[] }>;
+			watermarks: Record<string, unknown>;
+		};
+		delete rawSwap.entries["tnf-dup"];
+		rawSwap.entries["tnf-alfa"]!.aliases = ["TNF"];
+		atomicWriteJson(swapStore.filePath, rawSwap);
+
+		const lk = await swapStore.recordLookup("copi");
+		assert.equal(lk.recorded, true);
+		assert.equal(lk.lookupCount, 1);
+		const persistedSwap = JSON.parse(fs.readFileSync(swapStore.filePath, "utf8")) as {
+			entries: Record<string, { aliases?: string[]; lookupCount?: number }>;
+		};
+		assert.equal(persistedSwap.entries["tnf-dup"], undefined, "recordLookup must NOT revert external deletion");
+		assert.deepEqual(persistedSwap.entries["tnf-alfa"]?.aliases, ["TNF"]);
+		assert.equal(persistedSwap.entries["copi"]?.lookupCount, 1);
+
+		// 3. Corrupt + .bak recovery on ALREADY-loaded instance (lastDiskStat !== null, kills MUT-537)
+		//    refreshes post-quarantine fingerprint before persistSync(), and later valid swap clears loadError
+		const bakDir = path.join(dir, "bak-recover");
+		const bakSeed = new GlossaryStore(bakDir);
+		bakSeed.load();
+		await bakSeed.upsert({ term: "COPI", quickSummary: "Coat 1." });
+		await bakSeed.upsert({ term: "COPII", quickSummary: "Coat 2." });
+		fs.writeFileSync(bakSeed.filePath, "{corrupt-primary", "utf8");
+
+		bakSeed.load();
+		assert.ok(bakSeed.loadError?.includes("recovered from backup"), "re-loading already-loaded store must recover from .bak");
+		assert.equal(bakSeed.count, 1, "recovered backup must restore COPI entry (count === 1, not 0)");
+		assert.ok(bakSeed.get("copi"));
+
+		atomicWriteJson(bakSeed.filePath, {
+			version: 1,
+			entries: {
+				clean: {
+					slug: "clean",
+					term: "Clean",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Replaced cleanly externally.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-06-01T00:00:00.000Z",
+					updatedAt: "2026-06-01T00:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		});
+		assert.equal(bakSeed.get("clean")?.term, "Clean");
+		assert.equal(bakSeed.loadError, undefined, "valid external reload must clear stale loadError");
+
+		// 4. Corrupt + no .bak sets MISSING_FINGERPRINT so later external file is adopted instead of overwritten
+		const noBakDir = path.join(dir, "corrupt-no-bak");
+		fs.mkdirSync(noBakDir, { recursive: true });
+		fs.writeFileSync(path.join(noBakDir, "glossary.json"), "{broken-without-bak", "utf8");
+		const noBakStore = new GlossaryStore(noBakDir);
+		noBakStore.load();
+		assert.ok(noBakStore.loadError?.includes("started fresh"));
+		atomicWriteJson(noBakStore.filePath, {
+			version: 1,
+			entries: {
+				rescued: {
+					slug: "rescued",
+					term: "Rescued",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Restored externally.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-06-01T00:00:00.000Z",
+					updatedAt: "2026-06-01T00:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		});
+		await noBakStore.upsert({ term: "Second", quickSummary: "Second entry." });
+		assert.ok(noBakStore.get("rescued"), "corrupt+no-.bak store must adopt externally created file on write");
+		assert.ok(noBakStore.get("second"));
+		assert.equal(noBakStore.loadError, undefined);
+
+		// 5. External deletion & corruption: reads keep RAM, writes throw fail-closed without resurrecting/clobbering disk
+		const fcDir = path.join(dir, "fail-closed");
+		const fcStore = new GlossaryStore(fcDir, { now: () => clock });
+		fcStore.load();
+		await fcStore.upsert({ term: "SNARE", quickSummary: "Fusion complex." });
+		const validSnapshot = fs.readFileSync(fcStore.filePath, "utf8");
+
+		// 5a. External deletion
+		fs.unlinkSync(fcStore.filePath);
+		assert.equal(fcStore.get("snare")?.term, "SNARE", "read keeps RAM when file deleted externally");
+		assert.equal(fcStore.count, 1);
+		await assert.rejects(() => fcStore.upsert({ term: "Ghost", quickSummary: "Must fail closed." }));
+		await assert.rejects(() => fcStore.recordLookup("snare"));
+		await assert.rejects(() => fcStore.setMuted("snare", true));
+		await assert.rejects(() => fcStore.delete("snare"));
+		await assert.rejects(() => fcStore.updateWatermarks({ chatId: "c1", chatMessageCount: 3 }));
+		assert.equal(fs.existsSync(fcStore.filePath), false, "fail-closed writes must not recreate deleted file");
+
+		// 5b. External corruption
+		fs.writeFileSync(fcStore.filePath, "{externally-corrupted", "utf8");
+		assert.equal(fcStore.get("snare")?.term, "SNARE", "read keeps RAM on external corruption");
+		await assert.rejects(() => fcStore.upsert({ term: "Ghost2", quickSummary: "Must fail closed." }));
+		assert.equal(fs.readFileSync(fcStore.filePath, "utf8"), "{externally-corrupted", "must not overwrite corrupt file");
+
+		// 5c. Restoring valid JSON recovers cleanly
+		atomicWriteJson(fcStore.filePath, JSON.parse(validSnapshot));
+		const resumed = await fcStore.upsert({ term: "Dynamin", quickSummary: "Vesicle scission GTPase." });
+		assert.equal(resumed.created, true);
+		assert.ok(fcStore.get("snare"));
+		assert.ok(fcStore.get("dynamin"));
+	});
+});
+
+test("P1-G2 & W-R2-2: upsertBatch empty no-op, watermark-only 0-rev commit, duplicate-slug first-write-wins rollback, onExternalReload non-reentrancy, and post-load symlink guard", async () => {
+	await withTempDir(async (dir) => {
+		// 1. Empty no-op -> 0 writes, 0 rev bump; W-R2-2 watermark-only -> 1 write, 0 rev bump
+		const batchDir = path.join(dir, "batch");
+		let externalReloads = 0;
+		const store = new GlossaryStore(batchDir, {
+			onExternalReload: () => {
+				externalReloads++;
+				// Re-entrant reads inside onExternalReload MUST NOT recurse (lastDiskStat updated before callback)
+				void store.count;
+				void store.listIndex({ notify: false });
+			},
+		});
+		store.load();
+
+		const noopRes = await store.upsertBatch([]);
+		assert.equal(noopRes.createdCount, 0);
+		assert.equal(noopRes.entries.length, 0);
+		assert.equal(store.revision, 0);
+		assert.equal(fs.existsSync(store.filePath), false, "empty upsertBatch must perform 0 disk writes");
+
+		// W-R2-2: inputs.length === 0 && watermarksChanged === true -> 1x persistSync without bumping revision!
+		const wmRes = await store.upsertBatch([], {
+			chatId: "chat-wm",
+			chatMessageCount: 3,
+			seededAt: "2026-06-01T00:00:00.000Z",
+		});
+		assert.equal(wmRes.createdCount, 0);
+		assert.equal(wmRes.revision, 0, "W-R2-2: watermark-only upsertBatch must NOT bump revision");
+		assert.equal(store.revision, 0);
+		assert.equal(fs.existsSync(store.filePath), true, "W-R2-2: watermark-only upsertBatch must persist to disk");
+		assert.equal(fs.existsSync(store.backupPath), false, "strictly 1 write occurred");
+		assert.equal(store.getChatMessageWatermark("chat-wm"), 3);
+		assert.equal(store.isChatSeeded("chat-wm"), true);
+
+		// Repeating identical watermark patch -> 0 writes (no .bak created)
+		await store.upsertBatch([], {
+			chatId: "chat-wm",
+			chatMessageCount: 3,
+			seededAt: "2026-06-01T00:00:00.000Z",
+		});
+		assert.equal(fs.existsSync(store.backupPath), false, "idempotent watermark patch must perform 0 disk writes");
+
+		// 2. N items with duplicate slug + existing update -> exact createdCount, 1 rev bump, 1 write
+		await store.upsert({ term: "Existing", quickSummary: "Original summary." });
+		const revBeforeBatch = store.revision;
+		const snapBeforeBatch = fs.readFileSync(store.filePath, "utf8");
+
+		const multiRes = await store.upsertBatch(
+			[
+				{ term: "Alpha", quickSummary: "First alpha.", aliases: ["A1"] },
+				{ term: "alpha", quickSummary: "Second alpha.", aliases: ["A2"] },
+				{ term: "Existing", quickSummary: "Updated existing.", aliases: ["EX"] },
+			],
+			{ chatId: "chat-wm", chatMessageCount: 5 },
+		);
+		assert.equal(multiRes.createdCount, 1, "duplicate slug in one batch must count as 1 creation, not 2");
+		assert.equal(multiRes.entries.length, 2);
+		assert.equal(store.revision, revBeforeBatch + 1);
+		assert.deepEqual(store.get("alpha")?.aliases, ["A1", "A2"]);
+		assert.equal(fs.readFileSync(store.backupPath, "utf8"), snapBeforeBatch, "batch must do strictly 1 persistSync");
+
+		// 3. First-write-wins rollback for duplicate slug on BOTH validation error AND persistSync failure
+		const revBeforeRollback = store.revision;
+		const existingSummaryBefore = store.get("existing")!.quickSummary;
+
+		// 3a. Validation error on 3rd item rolls back duplicate new slug completely (never leaves 1st copy in RAM!)
+		await assert.rejects(
+			() =>
+				store.upsertBatch(
+					[
+						{ term: "DupGhost", quickSummary: "First ghost." },
+						{ term: "dupghost", quickSummary: "Second ghost." },
+						{ term: "Existing", quickSummary: "Should rollback." },
+						{ term: "", quickSummary: "Invalid empty term." },
+					],
+					{ chatId: "chat-wm", chatMessageCount: 99 },
+				),
+			/Term must be a non-empty string/,
+		);
+		assert.equal(store.get("dupghost"), null, "first-write-wins rollback must remove duplicate new slug completely");
+		assert.equal(store.get("existing")?.quickSummary, existingSummaryBefore);
+		assert.equal(store.getChatMessageWatermark("chat-wm"), 5);
+		assert.equal(store.revision, revBeforeRollback);
+
+		// 3b. persistSync failure (sabotaged .bak dir) rolls back duplicate new slug, existing entry, watermarks, and revision
+		fs.rmSync(store.backupPath, { force: true });
+		fs.mkdirSync(store.backupPath);
+		await assert.rejects(
+			() =>
+				store.upsertBatch(
+					[
+						{ term: "DiskGhost", quickSummary: "First disk ghost." },
+						{ term: "diskghost", quickSummary: "Second disk ghost." },
+						{ term: "Existing", quickSummary: "Should rollback on disk failure." },
+					],
+					{ chatId: "chat-wm", chatMessageCount: 77 },
+				),
+			/Expected regular file path/,
+		);
+		assert.equal(store.get("diskghost"), null, "first-write-wins rollback must remove duplicate new slug on persist failure");
+		assert.equal(store.get("existing")?.quickSummary, existingSummaryBefore);
+		assert.equal(store.getChatMessageWatermark("chat-wm"), 5);
+		assert.equal(store.revision, revBeforeRollback);
+		fs.rmdirSync(store.backupPath);
+
+		// 4. onExternalReload non-reentrancy, listIndex({ notify: false }) silence, and empty-batch reload notification
+		const doc = JSON.parse(fs.readFileSync(store.filePath, "utf8")) as {
+			version: number;
+			entries: Record<string, Record<string, unknown>>;
+			watermarks: Record<string, unknown>;
+		};
+		doc.entries["existing"]!.quickSummary = "Externally changed 1.";
+		atomicWriteJson(store.filePath, doc);
+		assert.equal(store.listIndex({ notify: false }).find((e) => e.slug === "existing")?.quickSummary, "Externally changed 1.");
+		assert.equal(externalReloads, 0, "listIndex({ notify: false }) must not fire onExternalReload");
+
+		doc.entries["existing"]!.quickSummary = "Externally changed 2.";
+		atomicWriteJson(store.filePath, doc);
+		assert.equal(store.listIndex().find((e) => e.slug === "existing")?.quickSummary, "Externally changed 2.");
+		assert.equal(externalReloads, 1, "listIndex() fires onExternalReload strictly once without re-entrant loop");
+
+		// Empty upsertBatch after external swap still fires onExternalReload once
+		doc.entries["existing"]!.quickSummary = "Externally changed 3.";
+		atomicWriteJson(store.filePath, doc);
+		await store.upsertBatch([]);
+		assert.equal(externalReloads, 2, "empty upsertBatch after external swap must still fire onExternalReload once");
+
+		// 5. Post-load symlink replacement of dataDirectory fails closed on write without clobbering
+		const symBase = path.join(dir, "sym-swap");
+		const targetDir = path.join(symBase, "data");
+		const movedReal = path.join(symBase, "real-moved");
+		const symStore = new GlossaryStore(targetDir);
+		symStore.load();
+		await symStore.upsert({ term: "COPI", quickSummary: "Coat." });
+		fs.renameSync(targetDir, movedReal);
+		fs.symlinkSync(movedReal, targetDir, process.platform === "win32" ? "junction" : "dir");
+		assert.equal(symStore.get("copi")?.term, "COPI", "read keeps RAM if dataDirectory replaced by symlink");
+		await assert.rejects(
+			() => symStore.upsert({ term: "Blocked", quickSummary: "Must reject symlink." }),
+			/Refusing symlink path/i,
+		);
+
+		// 6. Mid-write external swap between syncFromDisk and persistSync (kills M2c via public now() option)
+		const raceDir = path.join(dir, "mid-write-race");
+		let swapOnNextNow = false;
+		const raceClock = Date.parse("2026-06-01T12:00:00.000Z");
+		const externalMidWriteDoc = {
+			version: 1,
+			entries: {
+				"ext-midwrite": {
+					slug: "ext-midwrite",
+					term: "ExtMidWrite",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Swapped externally between syncFromDisk and persistSync.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-06-01T12:00:00.000Z",
+					updatedAt: "2026-06-01T12:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		};
+		const raceStore = new GlossaryStore(raceDir, {
+			now: () => {
+				if (swapOnNextNow) {
+					swapOnNextNow = false;
+					atomicWriteJson(raceStore.filePath, externalMidWriteDoc);
+				}
+				return raceClock;
+			},
+		});
+		raceStore.load();
+		await raceStore.upsert({ term: "Base1", quickSummary: "First base entry." });
+		await raceStore.upsert({ term: "Base2", quickSummary: "Second base entry (creates .bak)." });
+		const bakBeforeRace = fs.readFileSync(raceStore.backupPath, "utf8");
+		const revBeforeRace = raceStore.revision;
+
+		swapOnNextNow = true;
+		await assert.rejects(
+			() => raceStore.upsert({ term: "LocalBlocked", quickSummary: "Must abort before clobbering disk or .bak." }),
+			/changed externally during write/i,
+		);
+		assert.equal(raceStore.revision, revBeforeRace, "failed persistSync must roll back revision");
+		assert.equal(
+			fs.readFileSync(raceStore.backupPath, "utf8"),
+			bakBeforeRace,
+			"persistSync pre-.bak check must leave existing .bak untouched",
+		);
+		const diskAfterRace = JSON.parse(fs.readFileSync(raceStore.filePath, "utf8")) as {
+			entries: Record<string, unknown>;
+		};
+		assert.ok(diskAfterRace.entries["ext-midwrite"], "external mid-write swap must remain intact on disk");
+		assert.equal(diskAfterRace.entries["localblocked"], undefined, "aborted write must never reach disk");
+		// Next read adopts the external swap cleanly and confirms RAM rollback (no localblocked)
+		assert.equal(raceStore.get("ext-midwrite")?.term, "ExtMidWrite");
+		assert.equal(raceStore.get("localblocked"), null, "aborted write must be rolled back from RAM");
+	});
+});

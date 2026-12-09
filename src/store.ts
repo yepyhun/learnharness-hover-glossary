@@ -130,8 +130,45 @@ function assertSafeKey(key: string, label: string): void {
 	}
 }
 
-function assertNotSymlinkSync(targetPath: string, requireDirectory = false): fs.Stats | null {
-	const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+interface DiskFingerprint {
+	exists: boolean;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+}
+
+const MISSING_FINGERPRINT: DiskFingerprint = Object.freeze({
+	exists: false,
+	size: 0n,
+	mtimeNs: 0n,
+	ctimeNs: 0n,
+	ino: 0n,
+});
+
+function fingerprintFromStat(stat: fs.BigIntStats | null): DiskFingerprint {
+	if (!stat) return MISSING_FINGERPRINT;
+	return {
+		exists: true,
+		size: stat.size,
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		ino: stat.ino,
+	};
+}
+
+function fingerprintsEqual(a: DiskFingerprint, b: DiskFingerprint): boolean {
+	return (
+		a.exists === b.exists &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs &&
+		a.ino === b.ino
+	);
+}
+
+function assertNotSymlinkSync(targetPath: string, requireDirectory = false): fs.BigIntStats | null {
+	const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false, bigint: true });
 	if (!stat) return null;
 	if (stat.isSymbolicLink()) {
 		throw new Error(`Refusing symlink path: ${targetPath}`);
@@ -143,6 +180,10 @@ function assertNotSymlinkSync(targetPath: string, requireDirectory = false): fs.
 		throw new Error(`Expected regular file path: ${targetPath}`);
 	}
 	return stat;
+}
+
+function readDiskFingerprintSync(filePath: string): DiskFingerprint {
+	return fingerprintFromStat(assertNotSymlinkSync(filePath, false));
 }
 
 function hasForbiddenKeyDeep(value: unknown, depth = 0): boolean {
@@ -406,8 +447,16 @@ function cloneEntry(entry: GlossaryEntry): GlossaryEntry {
 	};
 }
 
+export interface GlossaryWatermarkPatch {
+	chatId?: string;
+	chatMessageCount?: number;
+	seededAt?: string;
+	sideChatCounts?: Record<string, number>;
+}
+
 export interface GlossaryStoreOptions {
 	now?: () => number;
+	onExternalReload?: () => void;
 }
 
 export class GlossaryStore {
@@ -418,9 +467,11 @@ export class GlossaryStore {
 	private data: GlossaryStoreData = createEmptyData();
 	private _revision = 0;
 	private _loadError?: string;
+	private lastDiskStat: DiskFingerprint | null = null;
 	private writeChain: Promise<void> = Promise.resolve();
 	private readonly lookupCooldownUntil = new Map<string, number>();
 	private readonly now: () => number;
+	private readonly onExternalReload?: () => void;
 
 	constructor(dataDirectory: string, options: GlossaryStoreOptions = {}) {
 		if (typeof dataDirectory !== "string" || !dataDirectory.trim()) {
@@ -430,6 +481,7 @@ export class GlossaryStore {
 		this.filePath = path.join(this.dataDirectory, STORE_FILENAME);
 		this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
 		this.now = options.now ?? (() => Date.now());
+		this.onExternalReload = options.onExternalReload;
 	}
 
 	get revision(): number {
@@ -441,6 +493,7 @@ export class GlossaryStore {
 	}
 
 	get count(): number {
+		this.syncFromDisk({ failClosed: false });
 		return Object.keys(this.data.entries).length;
 	}
 
@@ -456,12 +509,14 @@ export class GlossaryStore {
 
 		if (!fileStat) {
 			this.data = createEmptyData();
+			this.lastDiskStat = MISSING_FINGERPRINT;
 			return;
 		}
 
 		try {
 			const raw = fs.readFileSync(this.filePath, "utf8");
 			this.data = parseStoreJson(raw);
+			this.lastDiskStat = fingerprintFromStat(fileStat);
 			return;
 		} catch (primaryError) {
 			const ts = new Date(this.now()).toISOString().replace(/[:.]/g, "-");
@@ -479,6 +534,7 @@ export class GlossaryStore {
 					const bakRaw = fs.readFileSync(this.backupPath, "utf8");
 					this.data = parseStoreJson(bakRaw);
 					this._loadError = `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and recovered from backup.`;
+					this.lastDiskStat = readDiskFingerprintSync(this.filePath);
 					this.persistSync();
 					return;
 				} catch {
@@ -488,25 +544,64 @@ export class GlossaryStore {
 
 			this.data = createEmptyData();
 			this._loadError = `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and started fresh.`;
+			this.lastDiskStat = MISSING_FINGERPRINT;
 		}
 	}
 
-	/** Strictly read-only entry lookup by slug. Never mutates lookupCount. */
-	get(slug: string): GlossaryEntry | null {
-		if (typeof slug !== "string" || !slug || isForbiddenKey(slug)) return null;
-		const entry = this.data.entries[slug];
-		return entry ? cloneEntry(entry) : null;
+	/**
+	 * Detect external changes to glossary.json using 64-bit BigInt stat fingerprints.
+	 * TOCTOU-safe: checks directory & file symlink/type stat strictly BEFORE reading.
+	 */
+	private syncFromDisk(opts?: { failClosed?: boolean; notify?: boolean }): boolean {
+		if (this.lastDiskStat === null) return false;
+		const failClosed = opts?.failClosed === true;
+		const notify = opts?.notify !== false;
+
+		let dirStat: fs.BigIntStats | null;
+		let fileStat: fs.BigIntStats | null;
+		try {
+			dirStat = assertNotSymlinkSync(this.dataDirectory, true);
+			fileStat = dirStat ? assertNotSymlinkSync(this.filePath, false) : null;
+		} catch (error) {
+			if (failClosed) throw error;
+			return false;
+		}
+
+		const current = fingerprintFromStat(fileStat);
+		if (fingerprintsEqual(current, this.lastDiskStat)) {
+			return false;
+		}
+
+		if (!current.exists) {
+			if (failClosed) {
+				throw new Error("Glossary data file was removed externally; refusing to overwrite with stale in-memory state");
+			}
+			return false;
+		}
+
+		let parsed: GlossaryStoreData;
+		try {
+			const raw = fs.readFileSync(this.filePath, "utf8");
+			parsed = parseStoreJson(raw);
+		} catch (error) {
+			if (failClosed) {
+				throw new Error(`Glossary data file changed externally and could not be parsed: ${(error as Error).message}`);
+			}
+			return false;
+		}
+
+		this.data = parsed;
+		this.lastDiskStat = current;
+		this._loadError = undefined;
+		this.lookupCooldownUntil.clear();
+		this._revision++;
+		if (notify) {
+			this.onExternalReload?.();
+		}
+		return true;
 	}
 
-	listEntries(): GlossaryEntry[] {
-		return Object.keys(this.data.entries).map((slug) => cloneEntry(this.data.entries[slug]!));
-	}
-
-	listIndex(): GlossaryIndexItem[] {
-		return Object.keys(this.data.entries).map((slug) => toIndexItem(this.data.entries[slug]!));
-	}
-
-	getWatermarks(): GlossaryWatermarks {
+	private cloneWatermarks(): GlossaryWatermarks {
 		const wm = createEmptyWatermarks();
 		for (const [k, v] of Object.entries(this.data.watermarks.chatMessages)) wm.chatMessages[k] = v;
 		for (const [k, v] of Object.entries(this.data.watermarks.sideChatMessages)) wm.sideChatMessages[k] = v;
@@ -514,25 +609,69 @@ export class GlossaryStore {
 		return wm;
 	}
 
+	/** Strictly read-only entry lookup by slug. Never mutates lookupCount. */
+	get(slug: string): GlossaryEntry | null {
+		if (typeof slug !== "string" || !slug || isForbiddenKey(slug)) return null;
+		this.syncFromDisk({ failClosed: false });
+		const entry = this.data.entries[slug];
+		return entry ? cloneEntry(entry) : null;
+	}
+
+	listEntries(): GlossaryEntry[] {
+		this.syncFromDisk({ failClosed: false });
+		return Object.keys(this.data.entries).map((slug) => cloneEntry(this.data.entries[slug]!));
+	}
+
+	listIndex(opts?: { notify?: boolean }): GlossaryIndexItem[] {
+		this.syncFromDisk({ failClosed: false, notify: opts?.notify });
+		return Object.keys(this.data.entries).map((slug) => toIndexItem(this.data.entries[slug]!));
+	}
+
+	getWatermarks(): GlossaryWatermarks {
+		this.syncFromDisk({ failClosed: false });
+		return this.cloneWatermarks();
+	}
+
 	isChatSeeded(chatId: string): boolean {
 		if (!chatId || isForbiddenKey(chatId)) return false;
+		this.syncFromDisk({ failClosed: false });
 		return typeof this.data.watermarks.seededChats[chatId] === "string";
 	}
 
 	getChatMessageWatermark(chatId: string): number {
 		if (!chatId || isForbiddenKey(chatId)) return 0;
+		this.syncFromDisk({ failClosed: false });
 		return this.data.watermarks.chatMessages[chatId] ?? 0;
 	}
 
 	getSideChatWatermark(chatId: string, threadId: string): number {
 		const key = `${chatId}:${threadId}`;
 		if (isForbiddenKey(chatId) || isForbiddenKey(threadId) || isForbiddenKey(key)) return 0;
+		this.syncFromDisk({ failClosed: false });
 		return this.data.watermarks.sideChatMessages[key] ?? 0;
 	}
 
-	/** Serialize mutations through a single FIFO promise chain. */
-	private enqueueWrite<T>(work: () => T): Promise<T> {
-		const next = this.writeChain.then(work, work);
+	/** Serialize mutations through a single FIFO promise chain with fail-closed external disk sync. */
+	private enqueueWrite<T>(
+		work: (reloaded: boolean) => T,
+		opts?: { notifyOnExternalReload?: boolean },
+	): Promise<T> {
+		const notifyOnExternalReload = opts?.notifyOnExternalReload === true;
+		const run = (): T => {
+			const reloaded = this.syncFromDisk({
+				failClosed: true,
+				notify: notifyOnExternalReload,
+			});
+			try {
+				return work(reloaded);
+			} catch (error) {
+				if (reloaded && !notifyOnExternalReload) {
+					this.onExternalReload?.();
+				}
+				throw error;
+			}
+		};
+		const next = this.writeChain.then(run, run);
 		this.writeChain = next.then(
 			() => undefined,
 			() => undefined,
@@ -540,11 +679,23 @@ export class GlossaryStore {
 		return next;
 	}
 
-	/** Atomic persistence: symlink guard -> .bak -> 0o600 tmp -> 3x retry rename. */
-	private persistSync(): void {
-		fs.mkdirSync(this.dataDirectory, { recursive: true });
+	/** Verify disk fingerprint matches lastDiskStat (throw-only, never reloads inside persistSync). */
+	private assertDiskUnchangedSync(): fs.BigIntStats | null {
 		assertNotSymlinkSync(this.dataDirectory, true);
 		const existingStat = assertNotSymlinkSync(this.filePath, false);
+		if (this.lastDiskStat !== null) {
+			const current = fingerprintFromStat(existingStat);
+			if (!fingerprintsEqual(current, this.lastDiskStat)) {
+				throw new Error("Glossary data file changed externally during write; aborting persist to prevent clobber");
+			}
+		}
+		return existingStat;
+	}
+
+	/** Atomic persistence: symlink guard -> fingerprint check -> .bak -> 0o600 tmp -> pre-rename check -> 3x retry rename. */
+	private persistSync(): void {
+		fs.mkdirSync(this.dataDirectory, { recursive: true });
+		const existingStat = this.assertDiskUnchangedSync();
 		assertNotSymlinkSync(this.backupPath, false);
 
 		if (existingStat) {
@@ -555,7 +706,9 @@ export class GlossaryStore {
 		const serialized = JSON.stringify(this.data, null, 2);
 		try {
 			fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+			this.assertDiskUnchangedSync();
 			renameWithRetrySync(tmpPath, this.filePath);
+			this.lastDiskStat = readDiskFingerprintSync(this.filePath);
 		} catch (error) {
 			try {
 				fs.unlinkSync(tmpPath);
@@ -566,144 +719,187 @@ export class GlossaryStore {
 		}
 	}
 
+	private buildUpsertEntry(
+		input: GlossaryUpsertInput,
+		nowIso: string,
+	): { slug: string; entry: GlossaryEntry; created: boolean } {
+		if (!isPlainRecord(input)) {
+			throw new Error("Invalid upsert payload");
+		}
+		if (typeof input.term !== "string" || !input.term.trim()) {
+			throw new Error("Term must be a non-empty string");
+		}
+		const rawTermTrimmed = input.term.replace(/\s+/g, " ").trim();
+		if (rawTermTrimmed.length > MAX_TERM_LEN) {
+			throw new Error(`Term exceeds ${MAX_TERM_LEN} characters`);
+		}
+		if (typeof input.quickSummary !== "string" || !input.quickSummary.trim()) {
+			throw new Error("quickSummary must be a non-empty string");
+		}
+		if (
+			input.summaryOrigin !== undefined &&
+			normalizeSummaryOrigin(input.summaryOrigin) === undefined
+		) {
+			throw new Error('summaryOrigin must be "seed", "llm", or "user"');
+		}
+		const incomingOrigin: GlossarySummaryOrigin = input.summaryOrigin ?? "user";
+
+		let slug: string;
+		if (input.slug !== undefined) {
+			assertSafeKey(input.slug, "slug");
+			slug = input.slug.trim();
+			if (slug.length > MAX_SLUG_LEN) {
+				throw new Error(`slug exceeds ${MAX_SLUG_LEN} characters`);
+			}
+		} else {
+			slug = slugifyTerm(rawTermTrimmed);
+		}
+		assertSafeKey(slug, "slug");
+
+		const existing = this.data.entries[slug];
+		const created = !existing;
+		const quickSummary = clampText(input.quickSummary, MAX_QUICK_SUMMARY_LEN);
+
+		const incomingAliases = input.aliases ?? [];
+		const mergedAliases = existing && !input.replaceCollections
+			? normalizeAliases([...existing.aliases, ...incomingAliases], rawTermTrimmed)
+			: normalizeAliases(incomingAliases, rawTermTrimmed);
+
+		const rawSteps = input.processSteps ?? input.steps;
+		let processSteps: string[] | undefined;
+		if (rawSteps !== undefined) {
+			processSteps = normalizeProcessSteps(rawSteps);
+		} else if (existing && !input.replaceCollections) {
+			processSteps = existing.processSteps ? [...existing.processSteps] : undefined;
+		}
+
+		const kind: GlossaryKind =
+			input.kind === "process" || input.kind === "concept"
+				? input.kind
+				: processSteps && processSteps.length > 0
+					? "process"
+					: existing?.kind ?? "concept";
+
+		const strictCase =
+			typeof input.strictCase === "boolean"
+				? input.strictCase
+				: existing?.strictCase;
+
+		// Merge course-tagged Markdown details
+		const detailsMap = new Map<string, GlossaryCourseDetail>();
+		if (existing && !input.replaceCollections) {
+			for (const d of existing.detailsByCourse) {
+				detailsMap.set(d.courseTag.toLowerCase(), { ...d });
+			}
+		}
+		if (Array.isArray(input.detailsByCourse)) {
+			for (const d of normalizeCourseDetails(input.detailsByCourse, nowIso)) {
+				detailsMap.set(d.courseTag.toLowerCase(), d);
+			}
+		}
+		if (typeof input.detail === "string" && input.detail.trim()) {
+			const tag = clampText(input.courseTag || "General", MAX_COURSE_TAG_LEN) || "General";
+			const key = tag.toLowerCase();
+			const incomingMd = clampMarkdown(input.detail, MAX_DETAIL_MARKDOWN_LEN);
+			const prevDetail = detailsMap.get(key);
+			if (prevDetail && !input.replaceCollections && !prevDetail.markdown.includes(incomingMd)) {
+				const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
+				detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
+			} else {
+				detailsMap.set(key, { courseTag: tag, markdown: incomingMd, updatedAt: nowIso });
+			}
+		}
+		const detailsByCourse = Array.from(detailsMap.values()).slice(0, MAX_COURSE_DETAILS);
+
+		// Merge sources (deduped by chatId + messageId)
+		const combinedSources: unknown[] = [];
+		if (existing) combinedSources.push(...existing.sources);
+		if (Array.isArray(input.sources)) combinedSources.push(...input.sources);
+		if (input.source) {
+			combinedSources.push({
+				...input.source,
+				addedAt: input.source.addedAt ?? nowIso,
+			});
+		}
+		const sources = normalizeSources(combinedSources, nowIso);
+
+		const protectedByOrigin = Boolean(
+			existing?.quickSummary &&
+			(
+				(existing.summaryOrigin === "user" && incomingOrigin !== "user") ||
+				(incomingOrigin === "seed" && existing.summaryOrigin !== "seed")
+			),
+		);
+		const canUpgradeSeeded = existing?.summaryOrigin === "seed" && incomingOrigin !== "seed";
+		const keepExistingSummary = Boolean(
+			existing?.quickSummary &&
+			(protectedByOrigin || (input.preserveExistingSummary && !canUpgradeSeeded)),
+		);
+		const nextSummaryOrigin: GlossarySummaryOrigin | undefined = keepExistingSummary
+			? existing?.summaryOrigin
+			: incomingOrigin;
+
+		const entry: GlossaryEntry = {
+			slug,
+			term: existing && keepExistingSummary ? existing.term : rawTermTrimmed,
+			kind,
+			aliases: mergedAliases,
+			...(strictCase !== undefined ? { strictCase } : {}),
+			quickSummary: keepExistingSummary ? existing!.quickSummary : quickSummary,
+			...(nextSummaryOrigin ? { summaryOrigin: nextSummaryOrigin } : {}),
+			...(processSteps ? { processSteps } : {}),
+			detailsByCourse,
+			sources,
+			muted: typeof input.muted === "boolean" ? input.muted : existing?.muted ?? false,
+			lookupCount: existing?.lookupCount ?? 0,
+			...(existing?.lastLookedUpAt ? { lastLookedUpAt: existing.lastLookedUpAt } : {}),
+			createdAt: existing?.createdAt ?? nowIso,
+			updatedAt: nowIso,
+		};
+
+		return { slug, entry, created };
+	}
+
+	private applyWatermarkPatch(patch?: GlossaryWatermarkPatch): boolean {
+		if (!patch) return false;
+		let changed = false;
+		if (patch.chatId && !isForbiddenKey(patch.chatId)) {
+			if (
+				typeof patch.chatMessageCount === "number" &&
+				Number.isSafeInteger(patch.chatMessageCount) &&
+				patch.chatMessageCount > (this.data.watermarks.chatMessages[patch.chatId] ?? 0)
+			) {
+				this.data.watermarks.chatMessages[patch.chatId] = patch.chatMessageCount;
+				changed = true;
+			}
+			if (typeof patch.seededAt === "string" && patch.seededAt.trim()) {
+				if (this.data.watermarks.seededChats[patch.chatId] !== patch.seededAt) {
+					this.data.watermarks.seededChats[patch.chatId] = patch.seededAt;
+					changed = true;
+				}
+			}
+		}
+		if (patch.sideChatCounts) {
+			for (const [key, count] of Object.entries(patch.sideChatCounts)) {
+				if (!key || isForbiddenKey(key)) continue;
+				if (
+					typeof count === "number" &&
+					Number.isSafeInteger(count) &&
+					count > (this.data.watermarks.sideChatMessages[key] ?? 0)
+				) {
+					this.data.watermarks.sideChatMessages[key] = count;
+					changed = true;
+				}
+			}
+		}
+		return changed;
+	}
+
 	upsert(input: GlossaryUpsertInput): Promise<{ entry: GlossaryEntry; created: boolean; revision: number }> {
 		return this.enqueueWrite(() => {
-			if (!isPlainRecord(input)) {
-				throw new Error("Invalid upsert payload");
-			}
-			if (typeof input.term !== "string" || !input.term.trim()) {
-				throw new Error("Term must be a non-empty string");
-			}
-			const rawTermTrimmed = input.term.replace(/\s+/g, " ").trim();
-			if (rawTermTrimmed.length > MAX_TERM_LEN) {
-				throw new Error(`Term exceeds ${MAX_TERM_LEN} characters`);
-			}
-			if (typeof input.quickSummary !== "string" || !input.quickSummary.trim()) {
-				throw new Error("quickSummary must be a non-empty string");
-			}
-			if (
-				input.summaryOrigin !== undefined &&
-				normalizeSummaryOrigin(input.summaryOrigin) === undefined
-			) {
-				throw new Error('summaryOrigin must be "seed", "llm", or "user"');
-			}
-			const incomingOrigin: GlossarySummaryOrigin = input.summaryOrigin ?? "user";
-
-			let slug: string;
-			if (input.slug !== undefined) {
-				assertSafeKey(input.slug, "slug");
-				slug = input.slug.trim();
-				if (slug.length > MAX_SLUG_LEN) {
-					throw new Error(`slug exceeds ${MAX_SLUG_LEN} characters`);
-				}
-			} else {
-				slug = slugifyTerm(rawTermTrimmed);
-			}
-			assertSafeKey(slug, "slug");
-
 			const nowIso = new Date(this.now()).toISOString();
-			const existing = this.data.entries[slug];
-			const created = !existing;
-			const quickSummary = clampText(input.quickSummary, MAX_QUICK_SUMMARY_LEN);
-
-			const incomingAliases = input.aliases ?? [];
-			const mergedAliases = existing && !input.replaceCollections
-				? normalizeAliases([...existing.aliases, ...incomingAliases], rawTermTrimmed)
-				: normalizeAliases(incomingAliases, rawTermTrimmed);
-
-			const rawSteps = input.processSteps ?? input.steps;
-			let processSteps: string[] | undefined;
-			if (rawSteps !== undefined) {
-				processSteps = normalizeProcessSteps(rawSteps);
-			} else if (existing && !input.replaceCollections) {
-				processSteps = existing.processSteps ? [...existing.processSteps] : undefined;
-			}
-
-			const kind: GlossaryKind =
-				input.kind === "process" || input.kind === "concept"
-					? input.kind
-					: processSteps && processSteps.length > 0
-						? "process"
-						: existing?.kind ?? "concept";
-
-			const strictCase =
-				typeof input.strictCase === "boolean"
-					? input.strictCase
-					: existing?.strictCase;
-
-			// Merge course-tagged Markdown details
-			const detailsMap = new Map<string, GlossaryCourseDetail>();
-			if (existing && !input.replaceCollections) {
-				for (const d of existing.detailsByCourse) {
-					detailsMap.set(d.courseTag.toLowerCase(), { ...d });
-				}
-			}
-			if (Array.isArray(input.detailsByCourse)) {
-				for (const d of normalizeCourseDetails(input.detailsByCourse, nowIso)) {
-					detailsMap.set(d.courseTag.toLowerCase(), d);
-				}
-			}
-			if (typeof input.detail === "string" && input.detail.trim()) {
-				const tag = clampText(input.courseTag || "General", MAX_COURSE_TAG_LEN) || "General";
-				const key = tag.toLowerCase();
-				const incomingMd = clampMarkdown(input.detail, MAX_DETAIL_MARKDOWN_LEN);
-				const prevDetail = detailsMap.get(key);
-				if (prevDetail && !input.replaceCollections && !prevDetail.markdown.includes(incomingMd)) {
-					const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
-					detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
-				} else {
-					detailsMap.set(key, { courseTag: tag, markdown: incomingMd, updatedAt: nowIso });
-				}
-			}
-			const detailsByCourse = Array.from(detailsMap.values()).slice(0, MAX_COURSE_DETAILS);
-
-			// Merge sources (deduped by chatId + messageId)
-			const combinedSources: unknown[] = [];
-			if (existing) combinedSources.push(...existing.sources);
-			if (Array.isArray(input.sources)) combinedSources.push(...input.sources);
-			if (input.source) {
-				combinedSources.push({
-					...input.source,
-					addedAt: input.source.addedAt ?? nowIso,
-				});
-			}
-			const sources = normalizeSources(combinedSources, nowIso);
-
-			const protectedByOrigin = Boolean(
-				existing?.quickSummary &&
-				(
-					(existing.summaryOrigin === "user" && incomingOrigin !== "user") ||
-					(incomingOrigin === "seed" && existing.summaryOrigin !== "seed")
-				),
-			);
-			const canUpgradeSeeded = existing?.summaryOrigin === "seed" && incomingOrigin !== "seed";
-			const keepExistingSummary = Boolean(
-				existing?.quickSummary &&
-				(protectedByOrigin || (input.preserveExistingSummary && !canUpgradeSeeded)),
-			);
-			const nextSummaryOrigin: GlossarySummaryOrigin | undefined = keepExistingSummary
-				? existing?.summaryOrigin
-				: incomingOrigin;
-
-			const entry: GlossaryEntry = {
-				slug,
-				term: existing && keepExistingSummary ? existing.term : rawTermTrimmed,
-				kind,
-				aliases: mergedAliases,
-				...(strictCase !== undefined ? { strictCase } : {}),
-				quickSummary: keepExistingSummary ? existing!.quickSummary : quickSummary,
-				...(nextSummaryOrigin ? { summaryOrigin: nextSummaryOrigin } : {}),
-				...(processSteps ? { processSteps } : {}),
-				detailsByCourse,
-				sources,
-				muted: typeof input.muted === "boolean" ? input.muted : existing?.muted ?? false,
-				lookupCount: existing?.lookupCount ?? 0,
-				...(existing?.lastLookedUpAt ? { lastLookedUpAt: existing.lastLookedUpAt } : {}),
-				createdAt: existing?.createdAt ?? nowIso,
-				updatedAt: nowIso,
-			};
-
-			const prevEntry = existing;
+			const { slug, entry, created } = this.buildUpsertEntry(input, nowIso);
+			const prevEntry = this.data.entries[slug];
 			const prevRevision = this._revision;
 			this.data.entries[slug] = entry;
 			this._revision++;
@@ -719,6 +915,78 @@ export class GlossaryStore {
 				throw error;
 			}
 			return { entry: cloneEntry(entry), created, revision: this._revision };
+		});
+	}
+
+	/**
+	 * Atomically upsert N entries + optional watermarks in <= 1 persistSync() with
+	 * first-write-wins rollback for duplicate slugs in the same batch.
+	 */
+	upsertBatch(
+		inputs: readonly GlossaryUpsertInput[],
+		watermarks?: GlossaryWatermarkPatch,
+	): Promise<{ entries: GlossaryEntry[]; createdCount: number; revision: number }> {
+		return this.enqueueWrite((reloaded) => {
+			if (!Array.isArray(inputs)) {
+				throw new Error("Invalid upsertBatch payload");
+			}
+			const nowIso = new Date(this.now()).toISOString();
+			const prevEntries = new Map<string, GlossaryEntry | undefined>();
+			const prevWatermarks = watermarks ? this.cloneWatermarks() : null;
+			const prevRevision = this._revision;
+			const finalBySlug = new Map<string, GlossaryEntry>();
+			let createdCount = 0;
+
+			try {
+				for (const input of inputs) {
+					const built = this.buildUpsertEntry(input, nowIso);
+					if (!prevEntries.has(built.slug)) {
+						prevEntries.set(built.slug, this.data.entries[built.slug]);
+					}
+					if (built.created) {
+						createdCount++;
+					}
+					this.data.entries[built.slug] = built.entry;
+					finalBySlug.set(built.slug, built.entry);
+				}
+
+				const watermarksChanged = this.applyWatermarkPatch(watermarks);
+
+				if (inputs.length === 0 && !watermarksChanged) {
+					if (reloaded) {
+						this.onExternalReload?.();
+					}
+					return { entries: [], createdCount: 0, revision: this._revision };
+				}
+
+				// Watermark-only commit persists in 1x persistSync without bumping _revision.
+				if (inputs.length > 0) {
+					this._revision++;
+				}
+				this.persistSync();
+
+				if (inputs.length === 0 && reloaded) {
+					this.onExternalReload?.();
+				}
+				return {
+					entries: Array.from(finalBySlug.values(), cloneEntry),
+					createdCount,
+					revision: this._revision,
+				};
+			} catch (error) {
+				for (const [slug, prevEntry] of prevEntries.entries()) {
+					if (prevEntry) {
+						this.data.entries[slug] = prevEntry;
+					} else {
+						delete this.data.entries[slug];
+					}
+				}
+				if (prevWatermarks) {
+					this.data.watermarks = prevWatermarks;
+				}
+				this._revision = prevRevision;
+				throw error;
+			}
 		});
 	}
 
@@ -751,10 +1019,13 @@ export class GlossaryStore {
 	}
 
 	delete(slug: string): Promise<{ deleted: boolean; revision: number }> {
-		return this.enqueueWrite(() => {
+		return this.enqueueWrite((reloaded) => {
 			assertSafeKey(slug, "slug");
 			const prevEntry = this.data.entries[slug];
 			if (!prevEntry) {
+				if (reloaded) {
+					this.onExternalReload?.();
+				}
 				return { deleted: false, revision: this._revision };
 			}
 			const prevCooldown = this.lookupCooldownUntil.get(slug);
@@ -835,47 +1106,14 @@ export class GlossaryStore {
 				lookupCount: entry.lookupCount,
 				lastLookedUpAt: nowIso,
 			};
-		});
+		}, { notifyOnExternalReload: true });
 	}
 
 	/** Atomically update extraction watermarks (no structural revision bump unless entries changed). */
-	updateWatermarks(patch: {
-		chatId?: string;
-		chatMessageCount?: number;
-		seededAt?: string;
-		sideChatCounts?: Record<string, number>;
-	}): Promise<void> {
+	updateWatermarks(patch: GlossaryWatermarkPatch): Promise<void> {
 		return this.enqueueWrite(() => {
-			const prevWatermarks = this.getWatermarks();
-			let changed = false;
-			if (patch.chatId && !isForbiddenKey(patch.chatId)) {
-				if (
-					typeof patch.chatMessageCount === "number" &&
-					Number.isSafeInteger(patch.chatMessageCount) &&
-					patch.chatMessageCount > (this.data.watermarks.chatMessages[patch.chatId] ?? 0)
-				) {
-					this.data.watermarks.chatMessages[patch.chatId] = patch.chatMessageCount;
-					changed = true;
-				}
-				if (typeof patch.seededAt === "string" && patch.seededAt.trim()) {
-					this.data.watermarks.seededChats[patch.chatId] = patch.seededAt;
-					changed = true;
-				}
-			}
-			if (patch.sideChatCounts) {
-				for (const [key, count] of Object.entries(patch.sideChatCounts)) {
-					if (!key || isForbiddenKey(key)) continue;
-					if (
-						typeof count === "number" &&
-						Number.isSafeInteger(count) &&
-						count > (this.data.watermarks.sideChatMessages[key] ?? 0)
-					) {
-						this.data.watermarks.sideChatMessages[key] = count;
-						changed = true;
-					}
-				}
-			}
-			if (changed) {
+			const prevWatermarks = this.cloneWatermarks();
+			if (this.applyWatermarkPatch(patch)) {
 				try {
 					this.persistSync();
 				} catch (error) {
@@ -883,7 +1121,7 @@ export class GlossaryStore {
 					throw error;
 				}
 			}
-		});
+		}, { notifyOnExternalReload: true });
 	}
 
 	/** Wait for any pending serialized disk writes to settle. */

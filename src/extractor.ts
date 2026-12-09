@@ -42,6 +42,7 @@ export const MAX_DELTA_CHARS = 12_000;
 export const MAX_PRESEED_ENTRIES = 15;
 export const MAX_DELTA_ENTRIES = 12;
 export const DEFAULT_MAX_RETRIES_PER_CHAT = 2;
+export const DEFAULT_RETRY_COOLDOWN_MS = 300_000;
 const EXTRACTION_TIMEOUT_MS = 45_000;
 
 const THINKING_RANK: Record<ThinkingLevel, number> = {
@@ -331,9 +332,10 @@ export async function seedFromGraph(
 		return { added: 0 };
 	}
 
-	let added = 0;
+	const seenSlugs = new Set<string>();
+	const candidates: GlossaryUpsertInput[] = [];
 	for (const node of nodes) {
-		if (signal?.aborted) break;
+		if (signal?.aborted) return { added: 0 };
 		const candidate = extractGraphCandidate(node);
 		if (!candidate) continue;
 		let slug: string;
@@ -342,11 +344,13 @@ export async function seedFromGraph(
 		} catch {
 			continue;
 		}
-		if (store.get(slug)) continue;
-		await store.upsert(candidate);
-		added++;
+		if (seenSlugs.has(slug) || store.get(slug)) continue;
+		seenSlugs.add(slug);
+		candidates.push(candidate);
 	}
-	return { added };
+	if (candidates.length === 0 || signal?.aborted) return { added: 0 };
+	const res = await store.upsertBatch(candidates);
+	return { added: res.createdCount };
 }
 
 // ─── Message & Response Parsing Helpers ──────────────────────────────────────
@@ -485,7 +489,7 @@ export function parseExtractedEntriesJson(rawText: string, limit: number): Extra
 			term,
 			...(kind ? { kind } : {}),
 			...(aliases && aliases.length > 0 ? { aliases } : {}),
-			...(typeof obj.strictCase === "boolean" ? { strictCase: obj.strictCase } : {}),
+			...(obj.strictCase === true ? { strictCase: true } : {}),
 			quickSummary,
 			...(processSteps && processSteps.length > 0 ? { processSteps } : {}),
 			...(detail ? { detail } : {}),
@@ -620,7 +624,7 @@ export function buildSystemPrompt(mode: "preseed" | "delta" | "selection", maxEn
 		"Use aliases strictly for true synonyms, abbreviations, or alternate spellings of that exact same concept.",
 		`Write quickSummary (<= ${MAX_QUICK_SUMMARY_LEN} chars; aim for <= 140 chars on regular terms) as a standalone canonical hover essence stating what the concept physically or functionally IS (structure, mechanism, or defining criterion) and its core role in direct, clear language while keeping essential domain terms. For acronyms or abbreviations, start quickSummary by expanding what the letters stand for (plus the learner's language equivalent if different, up to ${MAX_QUICK_SUMMARY_LEN} chars) before the concise essence. Never write circular restatements/tautologies or trap the definition in single-turn incidental context or analogies; put turn-specific parallels and examples into detail.`,
 		"ALWAYS include detail for every substantive entry: a fuller Markdown explanation for the clicked full view. Ground detail first in the concept's broader domain identity (overall structure, main roles, key mechanisms, and distinctions across the subject — never narrow it solely to the current turn's angle), then briefly connect any lesson-specific role or parallel; expand on quickSummary rather than repeating it (and include ordered processSteps for processes).",
-		`Return ONLY valid JSON: {"entries":[{"term":"...","kind":"concept"|"process","aliases":["..."],"strictCase":false,"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"fuller markdown explanation for detail view","courseTag":"optional subject/course label"}]}`,
+		`Return ONLY valid JSON: {"entries":[{"term":"...","kind":"concept"|"process","aliases":["..."],"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"fuller markdown explanation for detail view","courseTag":"optional subject/course label"}]} (set "strictCase":true only when a non-acronym canonical term requires case-sensitive matching).`,
 		'If no domain concepts or processes are present, return {"entries":[]}.',
 	].join("\n");
 }
@@ -648,7 +652,7 @@ export class GlossaryExtractor {
 
 	private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly queuedChats = new Set<string>();
-	private readonly retryCounts = new Map<string, number>();
+	private readonly retryState = new Map<string, { count: number; lastFailedAt: number }>();
 	private processingPromise: Promise<void> | null = null;
 	private disposed = false;
 
@@ -708,6 +712,17 @@ export class GlossaryExtractor {
 		}
 		this.debounceTimers.clear();
 		this.queuedChats.clear();
+		this.retryState.clear();
+	}
+
+	private recordChatFailure(chatId: string): void {
+		const prev = this.retryState.get(chatId);
+		const nowMs = this.now();
+		const count =
+			prev && nowMs - prev.lastFailedAt < DEFAULT_RETRY_COOLDOWN_MS
+				? prev.count + 1
+				: 1;
+		this.retryState.set(chatId, { count, lastFailedAt: nowMs });
 	}
 
 	private enqueueAndDrain(chatId: string): void {
@@ -733,6 +748,7 @@ export class GlossaryExtractor {
 			try {
 				await this.processChat(nextChatId);
 			} catch {
+				this.recordChatFailure(nextChatId);
 				// Isolated failure: do not crash backend activation
 			}
 		}
@@ -797,8 +813,14 @@ export class GlossaryExtractor {
 
 	private async processChat(chatId: string): Promise<void> {
 		if (this.disposed || this.signal.aborted) return;
-		const attempts = this.retryCounts.get(chatId) ?? 0;
-		if (attempts >= this.maxRetriesPerChat) return;
+		if (this.maxRetriesPerChat <= 0) return;
+		const retry = this.retryState.get(chatId);
+		if (retry && retry.count >= this.maxRetriesPerChat) {
+			if (this.now() - retry.lastFailedAt < DEFAULT_RETRY_COOLDOWN_MS) {
+				return;
+			}
+			this.retryState.delete(chatId);
+		}
 
 		let session: ChatRecord | null;
 		try {
@@ -812,46 +834,46 @@ export class GlossaryExtractor {
 
 		// Stage 2: Pre-seed once per chat from title + opening prompt + plan tree
 		if (!this.store.isChatSeeded(chatId)) {
-			const seedPayload = buildPreseedPayload(session);
+			const preseedSession = session;
+			const seedPayload = buildPreseedPayload(preseedSession);
 			if (seedPayload.trim()) {
 				const result = await this.invokeBackgroundLlm("preseed", seedPayload, MAX_PRESEED_ENTRIES);
 				if (this.disposed || this.signal.aborted) return;
 				if (result.status !== "ok") {
 					if (result.status === "failed") {
-						this.retryCounts.set(chatId, attempts + 1);
+						this.recordChatFailure(chatId);
 					}
 					return;
 				}
 
-				for (const item of result.items) {
-					if (this.disposed || this.signal.aborted) return;
-					await this.store.upsert({
-						term: item.term,
-						kind: item.kind,
-						aliases: item.aliases,
-						strictCase: item.strictCase,
-						quickSummary: item.quickSummary,
-						summaryOrigin: "llm",
-						processSteps: item.processSteps,
-						detail: item.detail,
-						courseTag: item.courseTag || session.title || undefined,
-						source: {
-							chatId,
-							messageId: session.messages?.[0]?.id,
-							chatTitle: session.title,
-							courseTag: item.courseTag || session.title || undefined,
-							excerpt: item.excerpt,
-						},
-						preserveExistingSummary: true,
-					});
-					mutatedEntries = true;
-				}
-				if (this.disposed || this.signal.aborted) return;
-				await this.store.updateWatermarks({
+				const preseedInputs: GlossaryUpsertInput[] = result.items.map((item) => ({
+					term: item.term,
+					kind: item.kind,
+					aliases: item.aliases,
+					strictCase: item.strictCase,
+					quickSummary: item.quickSummary,
+					summaryOrigin: "llm",
+					processSteps: item.processSteps,
+					detail: item.detail,
+					courseTag: item.courseTag || preseedSession.title || undefined,
+					source: {
+						chatId,
+						messageId: preseedSession.messages?.[0]?.id,
+						chatTitle: preseedSession.title,
+						courseTag: item.courseTag || preseedSession.title || undefined,
+						excerpt: item.excerpt,
+					},
+					preserveExistingSummary: true,
+				}));
+				await this.store.upsertBatch(preseedInputs, {
 					chatId,
 					seededAt: new Date(this.now()).toISOString(),
-					chatMessageCount: session.messages.length > 0 ? 1 : 0,
+					chatMessageCount: preseedSession.messages.length > 0 ? 1 : 0,
 				});
+				if (preseedInputs.length > 0) {
+					mutatedEntries = true;
+				}
+				this.retryState.delete(chatId);
 			}
 		}
 
@@ -868,7 +890,8 @@ export class GlossaryExtractor {
 			return;
 		}
 
-		const delta = buildDeltaPayload(session, this.store);
+		const deltaSession = session;
+		const delta = buildDeltaPayload(deltaSession, this.store);
 		if (!delta.hasNewRawMessages) {
 			if (mutatedEntries) this.onUpdated();
 			return;
@@ -877,11 +900,18 @@ export class GlossaryExtractor {
 		if (!delta.text.trim()) {
 			// Only non-prose messages appeared; advance watermarks without calling LLM
 			if (this.disposed || this.signal.aborted) return;
-			await this.store.updateWatermarks({
-				chatId,
-				chatMessageCount: delta.nextChatMessageCount,
-				sideChatCounts: delta.nextSideChatCounts,
-			});
+			try {
+				await this.store.updateWatermarks({
+					chatId,
+					chatMessageCount: delta.nextChatMessageCount,
+					sideChatCounts: delta.nextSideChatCounts,
+				});
+			} catch (error) {
+				if (mutatedEntries && !this.disposed && !this.signal.aborted) {
+					this.onUpdated();
+				}
+				throw error;
+			}
 			if (mutatedEntries) this.onUpdated();
 			return;
 		}
@@ -890,44 +920,49 @@ export class GlossaryExtractor {
 		if (this.disposed || this.signal.aborted) return;
 		if (deltaResult.status !== "ok") {
 			if (deltaResult.status === "failed") {
-				this.retryCounts.set(chatId, (this.retryCounts.get(chatId) ?? 0) + 1);
+				this.recordChatFailure(chatId);
 			}
 			if (mutatedEntries) this.onUpdated();
 			return;
 		}
 
-		for (const item of deltaResult.items) {
-			if (this.disposed || this.signal.aborted) return;
-			await this.store.upsert({
-				term: item.term,
-				kind: item.kind,
-				aliases: item.aliases,
-				strictCase: item.strictCase,
-				quickSummary: item.quickSummary,
-				summaryOrigin: "llm",
-				processSteps: item.processSteps,
-				detail: item.detail,
-				courseTag: item.courseTag || session.title || undefined,
-				source: {
-					chatId,
-					messageId: delta.latestMessageId,
-					chatTitle: session.title,
-					courseTag: item.courseTag || session.title || undefined,
-					excerpt: item.excerpt,
-				},
-				preserveExistingSummary: true,
+		const deltaInputs: GlossaryUpsertInput[] = deltaResult.items.map((item) => ({
+			term: item.term,
+			kind: item.kind,
+			aliases: item.aliases,
+			strictCase: item.strictCase,
+			quickSummary: item.quickSummary,
+			summaryOrigin: "llm",
+			processSteps: item.processSteps,
+			detail: item.detail,
+			courseTag: item.courseTag || deltaSession.title || undefined,
+			source: {
+				chatId,
+				messageId: delta.latestMessageId,
+				chatTitle: deltaSession.title,
+				courseTag: item.courseTag || deltaSession.title || undefined,
+				excerpt: item.excerpt,
+			},
+			preserveExistingSummary: true,
+		}));
+
+		try {
+			await this.store.upsertBatch(deltaInputs, {
+				chatId,
+				chatMessageCount: delta.nextChatMessageCount,
+				sideChatCounts: delta.nextSideChatCounts,
 			});
+		} catch (error) {
+			if (mutatedEntries && !this.disposed && !this.signal.aborted) {
+				this.onUpdated();
+			}
+			throw error;
+		}
+		if (deltaInputs.length > 0) {
 			mutatedEntries = true;
 		}
 
-		if (this.disposed || this.signal.aborted) return;
-		await this.store.updateWatermarks({
-			chatId,
-			chatMessageCount: delta.nextChatMessageCount,
-			sideChatCounts: delta.nextSideChatCounts,
-		});
-
-		this.retryCounts.delete(chatId);
+		this.retryState.delete(chatId);
 		if (mutatedEntries) {
 			this.onUpdated();
 		}

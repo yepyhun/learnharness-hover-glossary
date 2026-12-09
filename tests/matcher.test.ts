@@ -57,9 +57,14 @@ test("auto-strict classifier routes acronyms, mixed-case, and formulas accuratel
 		assert.equal(isStrictCodeTerm(folded), false, `expected folded: ${folded}`);
 	}
 
-	// Explicit strictCase override
+	// Upward-only strictCase: true forces strict; false/undefined auto-classify
 	assert.equal(isStrictCodeTerm("Cell", true), true);
-	assert.equal(isStrictCodeTerm("COPI", false), false);
+	assert.equal(isStrictCodeTerm("COPI", false), true);
+	assert.equal(isStrictCodeTerm("Ly", false), true);
+	assert.equal(isStrictCodeTerm("Rb"), true);
+	assert.equal(isStrictCodeTerm("H\u207a-pump", false), false);
+	assert.equal(isStrictCodeTerm("G\u2080\u2013phase", false), false);
+	assert.equal(isStrictCodeTerm("SA-\u03b2-gal", false), false);
 });
 
 test("dirty case 1: bounded prefix inflection and short-word guard", () => {
@@ -345,8 +350,9 @@ test("D-1 & D-3: 2-pass canonical term > alias priority prevents cross-entry hij
 	assert.deepEqual(matchedSlices(pathwayText, [...pathwayEntries].reverse()), expectedPathway);
 });
 
-test("D-4 & W-2: cross-bucket canonical beats strict alias and duplicate-canonical ties are deterministic", () => {
-	// Cross-bucket: Rb has strictCase: true alias "E2F", while E2F has strictCase: false canonical term "E2F"
+test("D-4 & W-2: canonical term beats strict/auto-strict alias and duplicate-canonical ties are deterministic", () => {
+	// Upward-only strictCase: canonical E2F auto-classifies as strict even with strictCase: false,
+	// and Rb's alias "E2F" does not inherit strictCase: true or hijack canonical E2F.
 	const crossBucketA: MatchableEntry[] = [
 		{ slug: "rb", term: "Rb", aliases: ["E2F"], strictCase: true },
 		{ slug: "e2f", term: "E2F", strictCase: false },
@@ -629,4 +635,132 @@ test("Unicode sub/superscripts, ionic charges, digit formulas (strictCase false)
 		{ key: "beta-oxidation", text: "\u03b2-oxidation" },
 		{ key: "gamma-tubulin", text: "\u03b3-tubulin" },
 	]);
+});
+
+test("P0-2 Alt C: upward-only strictCase blocks short-code FP, rescues prose aliases, and preserves formulas & inflected compounds", () => {
+	const entries: MatchableEntry[] = [
+		{ slug: "er", term: "Endoplasmic reticulum", aliases: ["ER"], strictCase: false },
+		{ slug: "sem", term: "Scanning electron microscopy", aliases: ["SEM"], strictCase: false },
+		{ slug: "der", term: "Rough ER", aliases: ["dER"], strictCase: false },
+		{ slug: "if", term: "Intermediate filament", aliases: ["IF"], strictCase: false },
+		{ slug: "etc", term: "Electron transport chain", aliases: ["ETC"], strictCase: false },
+		{ slug: "pm", term: "Plasma membrane", aliases: ["PM"], strictCase: false },
+		{ slug: "em", term: "Electron microscopy", aliases: ["EM"], strictCase: false },
+		{ slug: "tom", term: "TOM complex", aliases: ["TOM"], strictCase: false },
+		{ slug: "tim", term: "TIM complex", aliases: ["TIM"], strictCase: false },
+		{ slug: "pas", term: "PAS stain", aliases: ["PAS"], strictCase: false },
+		{ slug: "mf", term: "Microfilament", aliases: ["MF"], strictCase: false },
+		{ slug: "mt", term: "Microtubule", aliases: ["MT"], strictCase: false },
+		{ slug: "ly", term: "Lymphocyte", aliases: ["Ly"], strictCase: false },
+		{ slug: "cos", term: "COS cell", aliases: ["COS"], strictCase: false },
+		// strictCase: true on canonical only -> prose aliases still route to folded Trie!
+		{
+			slug: "atp",
+			term: "ATP",
+			aliases: ["adenosine triphosphate", "hematoxylin\u2013eosin"],
+			strictCase: true,
+		},
+		// Formulas & inflectable hyphen/en-dash compounds with legacy strictCase: false
+		{ slug: "axoneme-mul", term: "9\u00d72+2", strictCase: false },
+		{ slug: "axoneme-x", term: "9x2+2", strictCase: false },
+		{ slug: "h2o", term: "H\u2082O", strictCase: false },
+		{ slug: "ca2", term: "Ca\u00b2\u207a", strictCase: false },
+		{ slug: "co2", term: "CO\u2082", strictCase: false },
+		{ slug: "tnf-a", term: "TNF-\u03b1", strictCase: false },
+		{ slug: "g0-fazis", term: "G\u2080-f\u00e1zis", strictCase: false },
+		{ slug: "h-pumpa", term: "H\u207a-pumpa", strictCase: false },
+		{ slug: "water-hu", term: "v\u00edz", strictCase: false },
+		{ slug: "lipid-hu", term: "zs\u00edr", strictCase: false },
+	];
+
+	// Dirty case 1: lowercase/accented prose produces 0 FP; exact codes match
+	assert.deepEqual(matchedSlices("c\u00e9lba \u00e9r, sem a d\u00e9r", entries), []);
+	assert.deepEqual(matchedSlices("ER-ben, SEM, dER-en", entries), [
+		{ key: "er", text: "ER" },
+		{ key: "sem", text: "SEM" },
+		{ key: "der", text: "dER" },
+	]);
+
+	// Dirty case 2: 11 short-code prose false positives -> 0; exact uppercase/TitleCase -> 11
+	assert.deepEqual(matchedSlices("if etc. 5 pm 2 em Tom Tim pas mf mt ly cos", entries), []);
+	assert.deepEqual(matchedSlices("IF ETC PM EM TOM TIM PAS MF MT Ly COS", entries), [
+		{ key: "if", text: "IF" },
+		{ key: "etc", text: "ETC" },
+		{ key: "pm", text: "PM" },
+		{ key: "em", text: "EM" },
+		{ key: "tom", text: "TOM" },
+		{ key: "tim", text: "TIM" },
+		{ key: "pas", text: "PAS" },
+		{ key: "mf", text: "MF" },
+		{ key: "mt", text: "MT" },
+		{ key: "ly", text: "Ly" },
+		{ key: "cos", text: "COS" },
+	]);
+
+	// Rescued prose aliases on strictCase: true entry still match case-insensitively and inflected
+	assert.deepEqual(
+		matchedSlices("Adenosine triphosphates and Hematoxylin\u2013eosins alongside ATP (not atp).", entries),
+		[
+			{ key: "atp", text: "Adenosine triphosphates" },
+			{ key: "atp", text: "Hematoxylin\u2013eosins" },
+			{ key: "atp", text: "ATP" },
+		],
+	);
+
+	// Dirty case 3: all 10 formula + inflected hyphen/en-dash + short folded words match; 9x2+2abc rejected
+	const formulaText =
+		"9\u00d72+2, 9x2+2, H\u2082O, Ca\u00b2\u207a, CO\u2082, TNF-\u03b1-s, G\u2080-f\u00e1zisban, G\u2080\u2013f\u00e1zisban, H\u207a-pump\u00e1k, v\u00edz, zs\u00edr; ignore 9\u00d72+2abc.";
+	assert.deepEqual(matchedSlices(formulaText, entries), [
+		{ key: "axoneme-mul", text: "9\u00d72+2" },
+		{ key: "axoneme-x", text: "9x2+2" },
+		{ key: "h2o", text: "H\u2082O" },
+		{ key: "ca2", text: "Ca\u00b2\u207a" },
+		{ key: "co2", text: "CO\u2082" },
+		{ key: "tnf-a", text: "TNF-\u03b1" },
+		{ key: "g0-fazis", text: "G\u2080-f\u00e1zisban" },
+		{ key: "g0-fazis", text: "G\u2080\u2013f\u00e1zisban" },
+		{ key: "h-pumpa", text: "H\u207a-pump\u00e1k" },
+		{ key: "water-hu", text: "v\u00edz" },
+		{ key: "lipid-hu", text: "zs\u00edr" },
+	]);
+});
+
+test("P1-G3a: bidirectional en-dash (U+2013) <-> hyphen matching with 1:1 UTF-16 offsets and negative guards", () => {
+	const entries: MatchableEntry[] = [
+		{ slug: "actin-myosin", term: "Actin\u2013myosin" },
+		{ slug: "alpha-beta-tubulin", term: "\u03b1\u2013\u03b2-tubulin" },
+		{ slug: "head-tail", term: "head\u2013tail" },
+		{ slug: "cdk1-cyclin-b", term: "Cdk1\u2013cyclin B" },
+		{ slug: "he-stain", term: "H&E", aliases: ["hematoxylin\u2013eosin"], strictCase: true },
+		{ slug: "cell-which", term: "cell-which" },
+		{ slug: "er", term: "ER" },
+		{ slug: "golgi", term: "Golgi" },
+		{ slug: "neg-hyphen", term: "- end", aliases: ["\u2013 end", "+ side"] },
+	];
+
+	// En-dash in text matches en-dash terms, hyphen in text matches en-dash terms, and vice versa
+	const text =
+		"Actin\u2013myosin and Actin-myosin; \u03b1\u2013\u03b2-tubulin and \u03b1-\u03b2-tubulin; head\u2013tail and head-tail; " +
+		"Cdk1-cyclin B and Cdk1\u2013cyclin B; hematoxylin\u2013eosins; ER\u2013Golgi.";
+	const matcher = createGlossaryMatcher(entries);
+	const ranges = matcher.matchText(text);
+	assert.deepEqual(
+		ranges.map((r) => ({ key: r.key, text: text.slice(r.start, r.end) })),
+		[
+			{ key: "actin-myosin", text: "Actin\u2013myosin" },
+			{ key: "actin-myosin", text: "Actin-myosin" },
+			{ key: "alpha-beta-tubulin", text: "\u03b1\u2013\u03b2-tubulin" },
+			{ key: "alpha-beta-tubulin", text: "\u03b1-\u03b2-tubulin" },
+			{ key: "head-tail", text: "head\u2013tail" },
+			{ key: "head-tail", text: "head-tail" },
+			{ key: "cdk1-cyclin-b", text: "Cdk1-cyclin B" },
+			{ key: "cdk1-cyclin-b", text: "Cdk1\u2013cyclin B" },
+			{ key: "he-stain", text: "hematoxylin\u2013eosins" },
+			{ key: "er", text: "ER" },
+			{ key: "golgi", text: "Golgi" },
+		],
+	);
+
+	// Negatives: leading hyphen/en-dash/plus symbols never collapse to bare words, spaced en-dash never bridges tokens
+	assert.deepEqual(matchedSlices("- end, \u2013 end, + side, a cell \u2013 which stays separate", entries), []);
 });

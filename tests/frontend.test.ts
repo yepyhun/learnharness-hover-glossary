@@ -1268,3 +1268,47 @@ test("Detail Surface click-outside-to-close backdrop dismiss, guards, listener c
 		dispose();
 	});
 });
+
+test("P1-G1: styles.css drives host --lh-decorator-underline-* tokens with 0 hardcoded underline/focus/hover/motion overrides", () => {
+	const cssText = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
+	const decoratorRuleRe =
+		/\.lh-plugin-inline-decorator\[data-plugin-decorator\^="concept-glossary\/"\]\s*\{([^}]*)\}/;
+	const match = decoratorRuleRe.exec(cssText);
+	assert.ok(match, "glossary inline decorator rule must exist");
+	const block = match[1]!;
+
+	assert.match(block, /--lh-decorator-underline-style\s*:\s*dotted\s*;/);
+	assert.match(block, /--lh-decorator-underline-thickness\s*:\s*1\.5px\s*;/);
+	assert.match(
+		block,
+		/--lh-decorator-underline-color\s*:\s*color-mix\(in srgb,\s*var\(--lh-accent,\s*var\(--primary,\s*#3b82f6\)\)\s*55%,\s*transparent\)\s*;/,
+	);
+	assert.match(block, /--lh-decorator-underline-hover-color\s*:\s*var\(--lh-accent,\s*var\(--primary,\s*#3b82f6\)\)\s*;/);
+	assert.match(block, /cursor\s*:\s*help\s*;/);
+
+	// Zero hardcoded text-decoration-* or focus/hover/reduced-motion overrides on the inline decorator
+	assert.equal(/text-decoration-/i.test(cssText), false, "must not hardcode text-decoration-* properties");
+	assert.equal(
+		/\.lh-plugin-inline-decorator\[data-plugin-decorator\^="concept-glossary\/"\]:focus-visible/.test(cssText),
+		false,
+		"must not override host :focus-visible focus ring",
+	);
+	assert.equal(
+		/\.lh-plugin-inline-decorator\[data-plugin-decorator\^="concept-glossary\/"\]:hover/.test(cssText),
+		false,
+		"must not override host :hover underline color",
+	);
+	const reducedIdx = cssText.indexOf("@media (prefers-reduced-motion: reduce)");
+	const instantIdx = cssText.indexOf('.cg-tooltip[data-instant="true"]');
+	assert.ok(reducedIdx > 0 && instantIdx > reducedIdx, "prefers-reduced-motion must stay before [data-instant=true]");
+	const reducedSection = cssText.slice(reducedIdx, instantIdx);
+	assert.equal(
+		reducedSection.includes(".lh-plugin-inline-decorator"),
+		false,
+		"must not duplicate host reduced-motion override for inline decorator",
+	);
+	assert.equal(reducedSection.includes(".cg-tooltip"), true, "must preserve .cg-tooltip reduced-motion rules");
+	assert.equal(reducedSection.includes(".cg-btn"), true, "must preserve .cg-btn reduced-motion rules");
+	assert.equal(cssText.includes(".cg-btn:hover"), true, "must preserve .cg-btn:hover inside fine-pointer query");
+	assert.equal(/transition\s*:\s*all\b/i.test(cssText), false, "must never use transition: all");
+});

@@ -915,3 +915,277 @@ test("Boundaries (179/180/181 + whitespace collapse) in parseExtractedEntriesJso
 		assert.equal(store.get("constructor"), null);
 	});
 });
+
+test("P0-2: buildSystemPrompt omits strictCase:false and parseExtractedEntriesJson emits strictCase:true only", () => {
+	for (const mode of ["preseed", "delta", "selection"] as const) {
+		const prompt = buildSystemPrompt(mode, mode === "selection" ? 1 : 12);
+		assert.equal(/"strictCase"\s*:\s*false/i.test(prompt), false, `${mode} prompt must omit "strictCase":false`);
+	}
+
+	const parsed = parseExtractedEntriesJson(
+		JSON.stringify({
+			entries: [
+				{ term: "ER", quickSummary: "Endoplasmic reticulum.", strictCase: false },
+				{ term: "Cell", quickSummary: "Basic unit of life.", strictCase: true },
+				{ term: "Lysosome", quickSummary: "Acidic digestive organelle." },
+			],
+		}),
+		10,
+	)!;
+	assert.equal(parsed.length, 3);
+	assert.equal("strictCase" in parsed[0]!, false, "strictCase:false must be omitted so store preserves existing true");
+	assert.equal(parsed[0]!.strictCase, undefined);
+	assert.equal(parsed[1]!.strictCase, true, "explicit strictCase:true must be preserved");
+	assert.equal("strictCase" in parsed[2]!, false);
+});
+
+test("P1-G2: seedFromGraph, preseed, and delta each commit in <= 1 atomic disk write with slug deduplication", async () => {
+	await withTempDir(async (dir) => {
+		// 1. seedFromGraph: 5 graph nodes (with duplicate slug) -> strictly 1 atomic write (no .bak created on fresh dir)
+		const seedDir = path.join(dir, "seed-batch");
+		const seedStore = new GlossaryStore(seedDir);
+		seedStore.load();
+		const graphSnapshot: GraphSnapshot = {
+			nodes: [
+				{ id: "n1", name: "Lysosome", statement: "Acidic digestive organelle.", aliases: [], createdAt: "2026-01-01T00:00:00.000Z", provenance: [] },
+				{ id: "n2", name: "lysosome", statement: "Duplicate slug candidate.", aliases: [], createdAt: "2026-01-01T00:00:00.000Z", provenance: [] },
+				{ id: "n3", name: "Peroxisome", statement: "Oxidative organelle degrading VLCFA.", aliases: [], createdAt: "2026-01-01T00:00:00.000Z", provenance: [] },
+				{ id: "n4", name: "Ribosome", statement: "Ribonucleoprotein translating mRNA.", aliases: [], createdAt: "2026-01-01T00:00:00.000Z", provenance: [] },
+				{ id: "n5", name: "Centrosome", statement: "Primary microtubule organizing center.", aliases: [], createdAt: "2026-01-01T00:00:00.000Z", provenance: [] },
+			],
+		};
+		const seedRes = await seedFromGraph(seedStore, {
+			directory: seedDir,
+			listSessions: () => [],
+			getSession: () => null,
+			graph: () => graphSnapshot,
+		});
+		assert.equal(seedRes.added, 4);
+		assert.equal(seedStore.count, 4);
+		assert.equal(seedStore.revision, 1, "seedFromGraph must commit all candidates in 1 revision bump");
+		assert.equal(fs.existsSync(seedStore.backupPath), false, "first batch write on fresh store must do strictly 1 persistSync (no .bak)");
+
+		// 2. Stage 2 preseed (6 items + watermarks) -> 1 write; Stage 3 delta (12 items incl. dup slug + watermarks) -> 1 write
+		const extDir = path.join(dir, "ext-batch");
+		const extStore = new GlossaryStore(extDir);
+		extStore.load();
+		const session: ChatRecord = {
+			id: "chat-batch",
+			title: "Organelle Traffic",
+			createdAt: "2026-05-01T09:00:00.000Z",
+			updatedAt: "2026-05-01T09:00:00.000Z",
+			messages: [{ id: "m0", role: "user", content: "Explain organelle sorting." }],
+			sideChats: [],
+		};
+
+		let callIdx = 0;
+		const controller = new AbortController();
+		const extractor = new GlossaryExtractor({
+			store: extStore,
+			learning: {
+				directory: extDir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-batch" ? session : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async () => {
+					callIdx++;
+					if (callIdx === 1) {
+						return okJsonResponse({
+							entries: Array.from({ length: 6 }, (_, i) => ({
+								term: `PreseedTerm${i}`,
+								kind: "concept",
+								quickSummary: `Preseed concept ${i}.`,
+							})),
+						});
+					}
+					return okJsonResponse({
+						entries: [
+							...Array.from({ length: 11 }, (_, i) => ({
+								term: `DeltaTerm${i}`,
+								kind: "concept",
+								quickSummary: `Delta concept ${i}.`,
+							})),
+							{
+								term: "DeltaTerm0",
+								kind: "concept",
+								aliases: ["DT0"],
+								quickSummary: "Duplicate slug in same delta batch.",
+							},
+						],
+					});
+				},
+			},
+			signal: controller.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		// Preseed only (1 message -> watermark advances to 1, no delta pass yet)
+		await extractor.runChatNow("chat-batch");
+		assert.equal(extStore.count, 6);
+		assert.equal(extStore.revision, 1, "preseed (6 items + watermarks) must bump revision once");
+		assert.equal(fs.existsSync(extStore.backupPath), false, "preseed + watermarks must do strictly 1 persistSync");
+
+		const snapshotBeforeDelta = fs.readFileSync(extStore.filePath, "utf8");
+
+		// Add new assistant turn -> Stage 3 delta commits 12 items (11 unique) + watermarks in 1 atomic write
+		session.messages.push({
+			id: "m1",
+			role: "assistant",
+			content: [{ type: "text", text: "Here are 11 new transport terms." }],
+		});
+		await extractor.runChatNow("chat-batch");
+		assert.equal(extStore.count, 17);
+		assert.equal(extStore.revision, 2, "delta (12 items + watermarks) must bump revision once");
+		assert.equal(
+			fs.readFileSync(extStore.backupPath, "utf8"),
+			snapshotBeforeDelta,
+			".bak after delta must match exact pre-delta snapshot (proving strictly 1 persistSync for all 12 items + watermarks)",
+		);
+		assert.deepEqual(extStore.get("deltaterm0")?.aliases, ["DT0"]);
+
+		extractor.dispose();
+	});
+});
+
+test("P1-G2: retry cooldown throttles < 300s, resets & retries >= 300s, throttles drainQueue write storms, and preserves <=0 guard", async () => {
+	await withTempDir(async (dir) => {
+		// 1. LLM failure cooldown & reset (t=0 fail, t=10s fail, t=60s throttled, t=310s retried & succeeds)
+		let clock = 1_000_000;
+		const store = new GlossaryStore(path.join(dir, "cooldown"), { now: () => clock });
+		store.load();
+
+		const session: ChatRecord = {
+			id: "chat-retry",
+			title: "Retry Session",
+			createdAt: "2026-05-01T09:00:00.000Z",
+			updatedAt: "2026-05-01T09:00:00.000Z",
+			messages: [{ id: "m0", role: "user", content: "Explain kinesin." }],
+			sideChats: [],
+		};
+
+		let failLlm = true;
+		let llmCalls = 0;
+		const ctrl = new AbortController();
+		const extractor = new GlossaryExtractor({
+			store,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-retry" ? session : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async () => {
+					llmCalls++;
+					if (failLlm) {
+						return { role: "assistant", stopReason: "error", content: [] };
+					}
+					return okJsonResponse({
+						entries: [{ term: "Kinesin", kind: "concept", quickSummary: "Plus-end-directed microtubule motor." }],
+					});
+				},
+			},
+			signal: ctrl.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+			maxRetriesPerChat: 2,
+			now: () => clock,
+		});
+
+		await extractor.runChatNow("chat-retry"); // t=0 fail #1
+		clock += 10_000;
+		await extractor.runChatNow("chat-retry"); // t=10s fail #2
+		assert.equal(llmCalls, 2);
+
+		clock += 50_000; // t=60s (50s since last fail < 300s) -> throttled
+		await extractor.runChatNow("chat-retry");
+		assert.equal(llmCalls, 2, "must stay throttled within cooldown window");
+
+		failLlm = false;
+		clock += 250_000; // t=310s (300s since last fail >= 300s) -> cooldown expired, retries & succeeds!
+		await extractor.runChatNow("chat-retry");
+		assert.equal(llmCalls, 3, "must reset and retry once cooldown elapses");
+		assert.ok(store.get("kinesin"));
+		extractor.dispose();
+
+		// 2. drainQueue write-exception anti-storm throttling (deleted glossary.json -> fail-closed throw must throttle!)
+		let stormClock = 2_000_000;
+		const stormStore = new GlossaryStore(path.join(dir, "storm"), { now: () => stormClock });
+		stormStore.load();
+		await stormStore.upsert({ term: "Existing", quickSummary: "Initial persisted entry." });
+		const backupSnapshot = fs.readFileSync(stormStore.filePath, "utf8");
+		fs.unlinkSync(stormStore.filePath); // force fail-closed throw on store write!
+
+		let stormLlmCalls = 0;
+		const stormCtrl = new AbortController();
+		const stormExtractor = new GlossaryExtractor({
+			store: stormStore,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-retry" ? session : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async () => {
+					stormLlmCalls++;
+					return okJsonResponse({
+						entries: [{ term: "Dynein", kind: "concept", quickSummary: "Minus-end microtubule motor." }],
+					});
+				},
+			},
+			signal: stormCtrl.signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+			maxRetriesPerChat: 2,
+			now: () => stormClock,
+		});
+
+		await stormExtractor.runChatNow("chat-retry"); // fail #1 (store throw)
+		stormClock += 10_000;
+		await stormExtractor.runChatNow("chat-retry"); // fail #2 (store throw)
+		stormClock += 10_000;
+		await stormExtractor.runChatNow("chat-retry"); // MUST be throttled!
+		assert.equal(stormLlmCalls, 2, "drainQueue store-write failures must throttle retries to prevent LLM storm");
+
+		// Restore file and advance past cooldown -> recovers cleanly
+		fs.writeFileSync(stormStore.filePath, backupSnapshot, "utf8");
+		stormClock += 300_000;
+		await stormExtractor.runChatNow("chat-retry");
+		assert.equal(stormLlmCalls, 3, "must recover after cooldown once disk issue resolves");
+		assert.ok(stormStore.get("dynein"));
+		stormExtractor.dispose();
+
+		// 3. maxRetriesPerChat <= 0 guard prevents all background LLM calls
+		let zeroCalls = 0;
+		const zeroExtractor = new GlossaryExtractor({
+			store: stormStore,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-zero" ? { ...session, id: "chat-zero" } : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async () => {
+					zeroCalls++;
+					return okJsonResponse({ entries: [] });
+				},
+			},
+			signal: new AbortController().signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+			maxRetriesPerChat: 0,
+		});
+		await zeroExtractor.runChatNow("chat-zero");
+		assert.equal(zeroCalls, 0, "maxRetriesPerChat <= 0 must short-circuit before calling LLM");
+		zeroExtractor.dispose();
+	});
+});

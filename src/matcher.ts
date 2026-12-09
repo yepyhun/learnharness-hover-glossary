@@ -66,7 +66,7 @@ const IS_ALNUM_RE = /[\p{L}\p{N}\p{M}]/u;
 const IS_LOWER_LETTER_RE = /\p{Ll}/u;
 const PURE_LETTER_TAIL_RE = /^\p{L}+$/u;
 const SPACE_SEP_RE = /^\s+$/;
-const HYPHEN_SEP_RE = /^-$/;
+const HYPHEN_SEP_RE = /^[-\u2013]$/;
 const SLASH_SEP_RE = /^\/$/;
 // Keep bounded digit formulas (e.g. 9x2+2, 9x3+0) atomic, and keep ion charge '+'
 // only when NOT followed by another letter/digit (so Ca2+ channels stays intact while mitochondria+ATP splits).
@@ -79,21 +79,24 @@ const MAX_MID_TAIL = 3;
 const TAIL_RATIO = 0.65;
 
 /**
- * Auto-strict single-token classifier (Rev 3 contract).
- * Applies only to single-token codes (no whitespace) unless explicit strictCase === true.
+ * Auto-strict single-token classifier (upward-only strictCase).
+ * explicitStrictCase === true forces strict; false/undefined auto-classify single-token codes.
  */
 export function isStrictCodeTerm(raw: string, explicitStrictCase?: boolean): boolean {
 	const t = normalizeSubSuper(raw.trim());
 	if (!t) return false;
 	if (explicitStrictCase === true) return true;
-	if (explicitStrictCase === false) return false;
 	if (/\s/.test(t)) return false;
+	// Hyphen/en-dash compounds ending in a >=3-letter lowercase word stay folded for inflection.
+	if (/[-\u2013]\p{Ll}{3,}$/u.test(t)) return false;
 
 	// 1. All-caps acronym (2..6 chars): ER, COPI, COPII, SNARE, NADPH, FADH2, M6P, TGN, ATP
 	if (t.length >= 2 && t.length <= 6 && /^[A-Z0-9]+$/.test(t)) return true;
-	// 2. Mixed-case non-initial uppercase (<= 8 chars): dER, mRNA, cAMP, pH, v-SNARE, NaCl
+	// 2. 2-char TitleCase symbol/code: Rb, Ly, Ca, Fe
+	if (/^[A-Z][a-z]$/.test(t)) return true;
+	// 3. Mixed-case non-initial uppercase (<= 8 chars): dER, mRNA, cAMP, pH, v-SNARE, NaCl
 	if (t.length <= 8 && /[A-Z]/.test(t.slice(1))) return true;
-	// 3. Short digit/symbol formula token excluding plain '-' (<= 8 chars): p53, G1/S, Ca2+, H2O, IL-6
+	// 4. Short digit/symbol formula token excluding plain '-' (<= 8 chars): p53, G1/S, Ca2+, H2O, IL-6, 9x2+2
 	if (t.length <= 8 && /[0-9+/_]/.test(t)) return true;
 	return false;
 }
@@ -343,18 +346,18 @@ export class GlossaryMatcher {
 		for (const entry of activeEntries) {
 			const canonical = entry.term?.trim();
 			if (canonical) {
-				indexSurface(canonical, entry.slug, entry.strictCase, true);
+				indexSurface(canonical, entry.slug, entry.strictCase === true ? true : undefined, true);
 			}
 		}
 
-		// Pass 2: aliases only claim unoccupied Trie slots.
+		// Pass 2: aliases only claim unoccupied Trie slots (per-surface auto-strict).
 		for (const entry of activeEntries) {
 			if (!entry.aliases) continue;
 			for (const alias of entry.aliases) {
 				if (typeof alias === "string") {
 					const trimmed = alias.trim();
 					if (trimmed) {
-						indexSurface(trimmed, entry.slug, entry.strictCase, false);
+						indexSurface(trimmed, entry.slug, undefined, false);
 					}
 				}
 			}

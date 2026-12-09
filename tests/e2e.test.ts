@@ -1348,3 +1348,351 @@ test("E2E backend: glossary.index RPC returns valid <dataDir>/locale.json overri
 		disposeBackend();
 	});
 });
+
+test("W-R2-1 E2E: real activateBackend external atomic swap across glossary.index, glossary.get, recordLookup, and mutating RPCs", async () => {
+	await withTempDir(async (dir) => {
+		const dataDir = path.join(dir, "plugin-data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		let clock = Date.parse("2026-11-01T10:00:00.000Z");
+
+		const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const emittedEvents: Array<{ topic: string; data: unknown }> = [];
+		const controller = new AbortController();
+		const backendCtx: PluginBackendContext = {
+			manifest: {
+				apiVersion: 1,
+				id: "concept-glossary",
+				name: "Hover Glossary",
+				version: "1.0.0",
+				minAppVersion: "0.8.0",
+			},
+			directory: dir,
+			dataDirectory: dataDir,
+			signal: controller.signal,
+			cleanup: () => undefined,
+			handle: (op, handler) => {
+				handlers.set(op, handler);
+				return () => handlers.delete(op);
+			},
+			registerTools: () => () => undefined,
+			registerInstructions: () => () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: { model: { provider: "openai", id: "mini" }, thinkingLevel: "medium" },
+					slots: {},
+					providers: [],
+				}),
+				complete: async () => {
+					throw new Error("not used");
+				},
+			},
+			events: {
+				on: () => () => undefined,
+				emit: (topic, data) => {
+					assertValidHostNotificationTopic(topic);
+					emittedEvents.push({ topic, data });
+				},
+			},
+		};
+
+		const callRpc = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			const h = handlers.get(op);
+			if (!h) throw new Error(`Missing RPC handler: ${op}`);
+			return (await h(input)) as T;
+		};
+
+		const glossaryPath = path.join(dataDir, "glossary.json");
+		const externalSwap = (mutator: (doc: {
+			version: number;
+			entries: Record<string, Record<string, unknown>>;
+			watermarks: Record<string, unknown>;
+		}) => void) => {
+			const doc = JSON.parse(fs.readFileSync(glossaryPath, "utf8")) as {
+				version: number;
+				entries: Record<string, Record<string, unknown>>;
+				watermarks: Record<string, unknown>;
+			};
+			mutator(doc);
+			const tmp = path.join(dataDir, `.ext-swap.${Math.random().toString(16).slice(2)}.tmp`);
+			fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), "utf8");
+			fs.renameSync(tmp, glossaryPath);
+		};
+
+		const disposeBackend = await activateBackend(backendCtx, { now: () => clock });
+		await callRpc("glossary.upsert", { term: "COPI", quickSummary: "Retrograde coat." });
+		await callRpc("glossary.upsert", { slug: "tnf-alfa", term: "TNF-alfa", quickSummary: "Cytokine." });
+		await callRpc("glossary.upsert", { slug: "tnf-eb1fbdc1", term: "TNF", quickSummary: "Duplicate entry." });
+
+		const initialIndex = await callRpc<{ revision: number; entries: Array<{ slug: string }> }>("glossary.index");
+		const revBeforeSwap = initialIndex.revision;
+		const emitsBeforeIndex = emittedEvents.length;
+
+		// 1. glossary.index adopts external swap with fresh revision and 0 self-re-entrant emits
+		externalSwap((doc) => {
+			delete doc.entries["tnf-eb1fbdc1"];
+			doc.entries["tnf-alfa"]!.aliases = ["TNF"];
+		});
+		const afterSwapIndex = await callRpc<{ revision: number; entries: Array<{ slug: string; aliases: string[] }> }>(
+			"glossary.index",
+		);
+		assert.ok(afterSwapIndex.revision > revBeforeSwap, "glossary.index must return freshly bumped revision");
+		assert.equal(afterSwapIndex.entries.some((e) => e.slug === "tnf-eb1fbdc1"), false);
+		assert.deepEqual(afterSwapIndex.entries.find((e) => e.slug === "tnf-alfa")?.aliases, ["TNF"]);
+		assert.equal(emittedEvents.length, emitsBeforeIndex, "glossary.index must emit 0 self-re-entrant glossary.updated events");
+
+		// 2. glossary.recordLookup after external swap emits 1 external-reload update and preserves swap + lookupCount+1
+		externalSwap((doc) => {
+			doc.entries["dynamin"] = {
+				slug: "dynamin",
+				term: "Dynamin",
+				kind: "concept",
+				aliases: [],
+				quickSummary: "Vesicle scission GTPase.",
+				detailsByCourse: [],
+				sources: [],
+				muted: false,
+				lookupCount: 0,
+				createdAt: "2026-11-01T10:00:00.000Z",
+				updatedAt: "2026-11-01T10:00:00.000Z",
+			};
+		});
+		const emitsBeforeLookupSwap = emittedEvents.length;
+		const lk1 = await callRpc<{ recorded: boolean; lookupCount: number }>("glossary.recordLookup", { slug: "copi" });
+		assert.equal(lk1.recorded, true);
+		assert.equal(lk1.lookupCount, 1);
+		assert.equal(emittedEvents.length, emitsBeforeLookupSwap + 1, "recordLookup after external swap must emit 1 update");
+		const diskAfterLookup = JSON.parse(fs.readFileSync(glossaryPath, "utf8")) as {
+			entries: Record<string, { lookupCount?: number }>;
+		};
+		assert.ok(diskAfterLookup.entries["dynamin"], "recordLookup must preserve externally added entry");
+		assert.equal(diskAfterLookup.entries["copi"]?.lookupCount, 1);
+
+		// Unchanged recordLookup remains silent (0 emits)
+		clock += LOOKUP_COOLDOWN_MS + 1000;
+		const emitsBeforeSilentLookup = emittedEvents.length;
+		const lk2 = await callRpc<{ recorded: boolean; lookupCount: number }>("glossary.recordLookup", { slug: "copi" });
+		assert.equal(lk2.recorded, true);
+		assert.equal(lk2.lookupCount, 2);
+		assert.equal(emittedEvents.length, emitsBeforeSilentLookup, "unchanged recordLookup must stay silent");
+
+		// 3. glossary.get after external swap adopts fresh entry and emits 1 update (second call emits 0)
+		externalSwap((doc) => {
+			doc.entries["dynamin"]!.quickSummary = "Updated Dynamin summary.";
+		});
+		const emitsBeforeGet = emittedEvents.length;
+		const got = await callRpc<{ entry: GlossaryEntry | null }>("glossary.get", { slug: "dynamin" });
+		assert.equal(got.entry?.quickSummary, "Updated Dynamin summary.");
+		assert.equal(emittedEvents.length, emitsBeforeGet + 1, "glossary.get after external swap must emit 1 update");
+		await callRpc("glossary.get", { slug: "dynamin" });
+		assert.equal(emittedEvents.length, emitsBeforeGet + 1, "unchanged glossary.get must emit 0");
+
+		// 4. Mutating RPCs after external swap emit <= 1 update (0 duplicate 2x emit)
+		// 4a. glossary.upsert
+		externalSwap((doc) => {
+			doc.entries["clathrin"] = {
+				slug: "clathrin",
+				term: "Clathrin",
+				kind: "concept",
+				aliases: [],
+				quickSummary: "Endocytic coat.",
+				detailsByCourse: [],
+				sources: [],
+				muted: false,
+				lookupCount: 0,
+				createdAt: "2026-11-01T10:00:00.000Z",
+				updatedAt: "2026-11-01T10:00:00.000Z",
+			};
+		});
+		const emitsBeforeUpsert = emittedEvents.length;
+		await callRpc("glossary.upsert", { term: "KDEL", quickSummary: "ER retrieval tag." });
+		assert.equal(emittedEvents.length, emitsBeforeUpsert + 1, "glossary.upsert after external swap must emit once (no 2x)");
+		const diskAfterUpsert = JSON.parse(fs.readFileSync(glossaryPath, "utf8")) as {
+			entries: Record<string, unknown>;
+		};
+		assert.ok(diskAfterUpsert.entries["clathrin"]);
+		assert.ok(diskAfterUpsert.entries["kdel"]);
+
+		// 4b. glossary.mute succeeds -> 1 emit
+		externalSwap((doc) => {
+			doc.entries["kdel"]!.quickSummary = "Externally refined KDEL summary.";
+		});
+		const emitsBeforeMute = emittedEvents.length;
+		await callRpc("glossary.mute", { slug: "copi", muted: true });
+		assert.equal(emittedEvents.length, emitsBeforeMute + 1, "glossary.mute after external swap must emit once (no 2x)");
+
+		// 4c. glossary.delete on externally already-deleted slug -> deleted:false + 1 external reload emit
+		externalSwap((doc) => {
+			delete doc.entries["kdel"];
+		});
+		const emitsBeforeNoopDelete = emittedEvents.length;
+		const delRes = await callRpc<{ deleted: boolean }>("glossary.delete", { slug: "kdel" });
+		assert.equal(delRes.deleted, false);
+		assert.equal(emittedEvents.length, emitsBeforeNoopDelete + 1, "no-op delete after external swap must still emit once");
+
+		// 4d. glossary.mute throwing after external deletion of target slug -> rejects + still emits 1 reload update
+		externalSwap((doc) => {
+			delete doc.entries["clathrin"];
+		});
+		const emitsBeforeThrowingMute = emittedEvents.length;
+		await assert.rejects(() => callRpc("glossary.mute", { slug: "clathrin", muted: true }), /not found/i);
+		assert.equal(
+			emittedEvents.length,
+			emitsBeforeThrowingMute + 1,
+			"throwing mutator after external swap must still emit 1 reload update",
+		);
+
+		// 5. External deletion causes mutating RPC to fail closed without recreating glossary.json
+		fs.unlinkSync(glossaryPath);
+		await assert.rejects(() => callRpc("glossary.upsert", { term: "Ghost", quickSummary: "Must fail." }));
+		assert.equal(fs.existsSync(glossaryPath), false);
+
+		disposeBackend();
+	});
+});
+
+test("BLOCKER #1 E2E: emitUpdated guards re-entrant external swap (1 event, monotonic revision, fresh count)", async () => {
+	await withTempDir(async (dir) => {
+		const dataDir = path.join(dir, "plugin-data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const glossaryPath = path.join(dataDir, "glossary.json");
+
+		const session: ChatRecord = {
+			id: "chat-reentrant",
+			title: "Vesicular Traffic",
+			createdAt: "2026-11-01T10:00:00.000Z",
+			updatedAt: "2026-11-01T10:05:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Explain COPI." },
+				{ id: "m1", role: "assistant", content: [{ type: "text", text: "COPI drives retrograde sorting." }] },
+			],
+			sideChats: [],
+		};
+
+		const catalog: ModelCatalogResponse = {
+			models: [
+				{
+					id: "mini-reason",
+					name: "Mini Reason",
+					provider: "openai",
+					reasoning: true,
+					input: ["text"],
+					supportedLevels: ["off", "medium"],
+					cost: null,
+					contextWindow: 128000,
+					maxTokens: 4096,
+				},
+			],
+			defaults: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" },
+			slots: { cheap: { model: { provider: "openai", id: "mini-reason" }, thinkingLevel: "medium" } },
+			providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
+		};
+
+		const serverEventListeners = new Set<(e: ServerEvent) => void>();
+		const emittedEvents: Array<{ revision: number; count: number }> = [];
+		let llmCalls = 0;
+
+		const backendCtx: PluginBackendContext = {
+			manifest: {
+				apiVersion: 1,
+				id: "concept-glossary",
+				name: "Hover Glossary",
+				version: "1.0.0",
+				minAppVersion: "0.8.0",
+			},
+			directory: dir,
+			dataDirectory: dataDir,
+			signal: new AbortController().signal,
+			cleanup: () => undefined,
+			handle: () => () => undefined,
+			registerTools: () => () => undefined,
+			registerInstructions: () => () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [
+					{ id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt },
+				],
+				getSession: (id) => (id === session.id ? session : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => catalog,
+				complete: async (): Promise<AssistantMessage> => {
+					llmCalls++;
+					if (llmCalls === 1) {
+						// Stage 2 preseed commits COPI (revision -> 1, count -> 1)
+						return {
+							role: "assistant",
+							stopReason: "stop",
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({
+										entries: [{ term: "COPI", kind: "concept", quickSummary: "Retrograde coat." }],
+									}),
+								},
+							],
+						};
+					}
+					// Between Stage 2 commit and Stage 3 error-return emitUpdated(), external process swaps glossary.json
+					const doc = JSON.parse(fs.readFileSync(glossaryPath, "utf8")) as {
+						version: number;
+						entries: Record<string, Record<string, unknown>>;
+						watermarks: Record<string, unknown>;
+					};
+					doc.entries["external-peer"] = {
+						slug: "external-peer",
+						term: "ExternalPeer",
+						kind: "concept",
+						aliases: [],
+						quickSummary: "Added externally between preseed and delta error exit.",
+						detailsByCourse: [],
+						sources: [],
+						muted: false,
+						lookupCount: 0,
+						createdAt: "2026-11-01T10:00:00.000Z",
+						updatedAt: "2026-11-01T10:00:00.000Z",
+					};
+					const tmp = path.join(dataDir, `.ext-reentrant.${Math.random().toString(16).slice(2)}.tmp`);
+					fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), "utf8");
+					fs.renameSync(tmp, glossaryPath);
+
+					// Stage 3 delta returns error -> processChat exits via `if (mutatedEntries) this.onUpdated()`
+					return { role: "assistant", stopReason: "error", content: [] };
+				},
+			},
+			events: {
+				on: (listener) => {
+					serverEventListeners.add(listener);
+					return () => serverEventListeners.delete(listener);
+				},
+				emit: (topic, data) => {
+					assertValidHostNotificationTopic(topic);
+					emittedEvents.push(data as { revision: number; count: number });
+				},
+			},
+		};
+
+		const disposeBackend = await activateBackend(backendCtx, { debounceMs: 5 });
+		for (const listener of serverEventListeners) {
+			listener({ type: "turn-settled", chatId: session.id });
+		}
+		await new Promise((r) => setTimeout(r, 80));
+
+		assert.equal(llmCalls, 2, "expected Stage 2 preseed + Stage 3 delta call");
+		assert.equal(emittedEvents.length, 1, "emitUpdated must emit strictly 1 event (no re-entrant double emit)");
+		assert.deepEqual(
+			emittedEvents[0],
+			{ revision: 2, count: 2 },
+			"single emitted event must carry fresh monotonic revision (2) and fresh count (2)",
+		);
+
+		disposeBackend();
+	});
+});
