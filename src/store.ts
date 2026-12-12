@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isStrictCodeTerm } from "./matcher.ts";
 import {
 	DEFAULT_GLOSSARY_LABELS,
 	GLOSSARY_STORE_VERSION,
@@ -56,6 +57,47 @@ const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const RENAME_MAX_ATTEMPTS = 3;
 const MAX_JSON_DEPTH = 24;
 const VALID_SUMMARY_ORIGINS: ReadonlySet<string> = new Set(["seed", "llm", "user"]);
+const CROSS_DEDUP_MIN_FOLDED_LEN = 5;
+const SUBPHASE_SHORT_MARKER_RE = /^(?:[a-z0-9]{1,2}|iii)$/i;
+
+function safeSlug(term: string): string | null {
+	try {
+		return slugifyTerm(term);
+	} catch {
+		return null;
+	}
+}
+
+function isSafeCrossSurface(surface: string): boolean {
+	const trimmed = surface.replace(/\s+/g, " ").trim();
+	if (!trimmed) return false;
+	if (isStrictCodeTerm(trimmed)) return false;
+	return foldText(trimmed).length >= CROSS_DEDUP_MIN_FOLDED_LEN;
+}
+
+function isSubPhaseOrComponent(a: string, b: string): boolean {
+	const tokensA = foldText(a).split(/[\s\-/]+/).filter(Boolean);
+	const tokensB = foldText(b).split(/[\s\-/]+/).filter(Boolean);
+	if (tokensA.length === 0 || tokensB.length === 0 || tokensA.length === tokensB.length) {
+		return false;
+	}
+	const [shorter, longer] = tokensA.length < tokensB.length ? [tokensA, tokensB] : [tokensB, tokensA];
+	for (let start = 0; start <= longer.length - shorter.length; start++) {
+		let matched = true;
+		for (let i = 0; i < shorter.length; i++) {
+			if (longer[start + i] !== shorter[i]) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched) {
+			const remaining = [...longer.slice(0, start), ...longer.slice(start + shorter.length)];
+			if (remaining.length >= 2) return true;
+			if (remaining.length === 1 && SUBPHASE_SHORT_MARKER_RE.test(remaining[0]!)) return true;
+		}
+	}
+	return false;
+}
 
 function normalizeSummaryOrigin(raw: unknown): GlossarySummaryOrigin | undefined {
 	return typeof raw === "string" && VALID_SUMMARY_ORIGINS.has(raw)
@@ -719,6 +761,69 @@ export class GlossaryStore {
 		}
 	}
 
+	private resolveExistingEntry(
+		incomingSlug: string,
+		rawTermTrimmed: string,
+		incomingAliases: readonly string[],
+		incomingStrictCase?: boolean,
+	): { entry: GlossaryEntry; crossMatched: boolean } | null {
+		const entries = Object.values(this.data.entries);
+
+		// Tier 1: legacy canonical slug match (0 FP, all lengths — catches pre-v1.1.0 typographical hash slugs)
+		const legacyMatches = entries.filter((entry) => safeSlug(entry.term) === incomingSlug);
+		if (legacyMatches.length === 1) {
+			return { entry: legacyMatches[0]!, crossMatched: true };
+		}
+		if (legacyMatches.length > 1) {
+			return null;
+		}
+
+		// Tier 2: safe bidirectional canonical<->alias match with 3-surface, strictCase, and sub-phase guards
+		if (incomingStrictCase === true || !isSafeCrossSurface(rawTermTrimmed)) {
+			return null;
+		}
+
+		// Direction 2a: existing entry aliases contain incoming canonical slug
+		const matches2a = entries.filter(
+			(entry) =>
+				entry.strictCase !== true &&
+				isSafeCrossSurface(entry.term) &&
+				!isSubPhaseOrComponent(entry.term, rawTermTrimmed) &&
+				entry.aliases.some((alias) => isSafeCrossSurface(alias) && safeSlug(alias) === incomingSlug),
+		);
+		if (matches2a.length === 1) {
+			return { entry: matches2a[0]!, crossMatched: true };
+		}
+		if (matches2a.length > 1) {
+			return null;
+		}
+
+		// Direction 2b (only when 2a is empty): incoming safe aliases match existing canonical slug
+		const safeIncomingAliasSlugs = new Set<string>();
+		for (const alias of incomingAliases) {
+			if (typeof alias !== "string" || !isSafeCrossSurface(alias)) continue;
+			const aliasSlug = safeSlug(alias);
+			if (aliasSlug) safeIncomingAliasSlugs.add(aliasSlug);
+		}
+		if (safeIncomingAliasSlugs.size === 0) {
+			return null;
+		}
+
+		const matches2b = entries.filter((entry) => {
+			if (entry.strictCase === true || !isSafeCrossSurface(entry.term)) return false;
+			const entrySlug = safeSlug(entry.term);
+			return (
+				entrySlug !== null &&
+				safeIncomingAliasSlugs.has(entrySlug) &&
+				!isSubPhaseOrComponent(entry.term, rawTermTrimmed)
+			);
+		});
+		if (matches2b.length === 1) {
+			return { entry: matches2b[0]!, crossMatched: true };
+		}
+		return null;
+	}
+
 	private buildUpsertEntry(
 		input: GlossaryUpsertInput,
 		nowIso: string,
@@ -756,14 +861,47 @@ export class GlossaryStore {
 		}
 		assertSafeKey(slug, "slug");
 
-		const existing = this.data.entries[slug];
+		const incomingAliases = input.aliases ?? [];
+		let existing = this.data.entries[slug];
+		let crossMatched = false;
+		if (!existing && input.slug === undefined && !input.replaceCollections) {
+			const resolved = this.resolveExistingEntry(slug, rawTermTrimmed, incomingAliases, input.strictCase);
+			if (resolved) {
+				existing = resolved.entry;
+				slug = resolved.entry.slug;
+				crossMatched = resolved.crossMatched;
+			}
+		}
 		const created = !existing;
 		const quickSummary = clampText(input.quickSummary, MAX_QUICK_SUMMARY_LEN);
 
-		const incomingAliases = input.aliases ?? [];
+		const protectedByOrigin = Boolean(
+			existing?.quickSummary &&
+			(
+				(existing.summaryOrigin === "user" && incomingOrigin !== "user") ||
+				(incomingOrigin === "seed" && existing.summaryOrigin !== "seed")
+			),
+		);
+		const canUpgradeSeeded = existing?.summaryOrigin === "seed" && incomingOrigin !== "seed";
+		const keepExistingSummary = Boolean(
+			existing?.quickSummary &&
+			(protectedByOrigin || (input.preserveExistingSummary && !canUpgradeSeeded)),
+		);
+		const nextSummaryOrigin: GlossarySummaryOrigin | undefined = keepExistingSummary
+			? existing?.summaryOrigin
+			: incomingOrigin;
+		const finalTerm = crossMatched
+			? existing!.term
+			: existing && keepExistingSummary
+				? existing.term
+				: rawTermTrimmed;
+
 		const mergedAliases = existing && !input.replaceCollections
-			? normalizeAliases([...existing.aliases, ...incomingAliases], rawTermTrimmed)
-			: normalizeAliases(incomingAliases, rawTermTrimmed);
+			? normalizeAliases(
+					[...existing.aliases, ...incomingAliases, ...(crossMatched ? [rawTermTrimmed] : [])],
+					finalTerm,
+				)
+			: normalizeAliases(incomingAliases, finalTerm);
 
 		const rawSteps = input.processSteps ?? input.steps;
 		let processSteps: string[] | undefined;
@@ -823,25 +961,9 @@ export class GlossaryStore {
 		}
 		const sources = normalizeSources(combinedSources, nowIso);
 
-		const protectedByOrigin = Boolean(
-			existing?.quickSummary &&
-			(
-				(existing.summaryOrigin === "user" && incomingOrigin !== "user") ||
-				(incomingOrigin === "seed" && existing.summaryOrigin !== "seed")
-			),
-		);
-		const canUpgradeSeeded = existing?.summaryOrigin === "seed" && incomingOrigin !== "seed";
-		const keepExistingSummary = Boolean(
-			existing?.quickSummary &&
-			(protectedByOrigin || (input.preserveExistingSummary && !canUpgradeSeeded)),
-		);
-		const nextSummaryOrigin: GlossarySummaryOrigin | undefined = keepExistingSummary
-			? existing?.summaryOrigin
-			: incomingOrigin;
-
 		const entry: GlossaryEntry = {
 			slug,
-			term: existing && keepExistingSummary ? existing.term : rawTermTrimmed,
+			term: finalTerm,
 			kind,
 			aliases: mergedAliases,
 			...(strictCase !== undefined ? { strictCase } : {}),

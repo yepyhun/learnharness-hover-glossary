@@ -256,16 +256,33 @@ export function normalizeSubSuper(input: string): string {
 	return input.replace(SUB_SUPER_RE, (ch) => SUB_SUPER_MAP[ch] ?? ch);
 }
 
+const TYPO_DASH_RE = /[\u2010-\u2015]/g;
+const TYPO_APOSTROPHE_RE = /[\u2018\u2019\u201a\u201b\u02bc]/g;
+const TYPO_QUOTE_RE = /[\u201c\u201d\u201e\u201f]/g;
+
 /**
- * Language-agnostic diacritic, sub/superscript, and case folding:
- * sub/superscript -> ASCII -> NFD decomposition -> strip combining marks -> German sharp S -> lowercase.
+ * 1:1 typographical punctuation folding for non-ASCII strings:
+ * dashes (U+2010..U+2015 -> "-"), apostrophes -> "'", quotes -> '"', NBSP -> " ".
+ * Deliberately excludes U+2212 MINUS SIGN and U+00D7 MULTIPLICATION SIGN to preserve scientific hash guards.
+ */
+function normalizeTypography(input: string): string {
+	return input
+		.replace(TYPO_DASH_RE, "-")
+		.replace(TYPO_APOSTROPHE_RE, "'")
+		.replace(TYPO_QUOTE_RE, '"')
+		.replace(/\u00a0/g, " ");
+}
+
+/**
+ * Language-agnostic diacritic, typographical punctuation, sub/superscript, and case folding:
+ * sub/superscript -> typography -> NFD decomposition -> strip combining marks -> German sharp S -> lowercase.
  * Fast-paths pure ASCII tokens directly to .toLowerCase() (mathematically identical).
  */
 export function foldText(input: string): string {
 	if (!NON_ASCII_RE.test(input)) {
 		return input.toLowerCase();
 	}
-	return normalizeSubSuper(input)
+	return normalizeTypography(normalizeSubSuper(input))
 		.normalize("NFD")
 		.replace(/\p{M}+/gu, "")
 		.replace(/\u00df/g, "ss")

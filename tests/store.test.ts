@@ -1240,3 +1240,266 @@ test("P1-G2 & W-R2-2: upsertBatch empty no-op, watermark-only 0-rev commit, dupl
 		assert.equal(raceStore.get("localblocked"), null, "aborted write must be rolled back from RAM");
 	});
 });
+
+test("D1: typographical slug normalization, legacy hash-slug merge, and Greek/minus-sign negative guards", async () => {
+	assert.equal(slugifyTerm("Calgary\u2013Cambridge Guide"), "calgary-cambridge-guide");
+	assert.equal(slugifyTerm("Calgary\u2014Cambridge Guide"), "calgary-cambridge-guide");
+	assert.equal(slugifyTerm("Calgary-Cambridge Guide"), "calgary-cambridge-guide");
+	assert.equal(
+		slugifyTerm("Understand the patient\u2019s perspective"),
+		slugifyTerm("Understand the patient's perspective"),
+	);
+	assert.equal(
+		slugifyTerm("Understand the patient\u2019s perspective"),
+		"understand-the-patient-s-perspective",
+	);
+	assert.equal(slugifyTerm("\u2018Signposting\u2019\u00a0"), slugifyTerm("'Signposting'"));
+
+	// Negative guards: Greek letters and U+2212 MINUS SIGN must retain collision-free hashes
+	assert.notEqual(slugifyTerm("\u03b1-helix"), slugifyTerm("\u03b2-helix"));
+	assert.match(slugifyTerm("\u03b1-helix"), /^helix-[0-9a-f]{8}$/);
+	assert.notEqual(slugifyTerm("+ end"), slugifyTerm("\u2212 end"));
+
+	// Legacy disk entry with hash-suffixed slug merges cleanly when incoming ASCII variant arrives
+	await withTempDir(async (dir) => {
+		const legacyDoc = {
+			version: 1,
+			entries: {
+				"calgary-cambridge-guide-deadbeef": {
+					slug: "calgary-cambridge-guide-deadbeef",
+					term: "Calgary\u2013Cambridge Guide",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Structured medical consultation framework.",
+					summaryOrigin: "llm",
+					detailsByCourse: [],
+					sources: [{ chatId: "chat-1", addedAt: "2026-06-01T10:00:00.000Z" }],
+					muted: false,
+					lookupCount: 2,
+					createdAt: "2026-06-01T10:00:00.000Z",
+					updatedAt: "2026-06-01T10:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		};
+		fs.writeFileSync(path.join(dir, "glossary.json"), JSON.stringify(legacyDoc, null, 2), "utf8");
+
+		const store = new GlossaryStore(dir);
+		store.load();
+		const res = await store.upsert({
+			term: "Calgary-Cambridge Guide",
+			quickSummary: "Updated summary.",
+			summaryOrigin: "llm",
+			detail: "New structured note.",
+			courseTag: "Clinical Communication",
+			preserveExistingSummary: true,
+		});
+		assert.equal(res.created, false, "ASCII variant must merge into legacy hash-slug entry");
+		assert.equal(store.count, 1);
+		assert.equal(res.entry.slug, "calgary-cambridge-guide-deadbeef");
+		assert.equal(res.entry.lookupCount, 2);
+		assert.equal(res.entry.detailsByCourse.length, 1);
+		assert.equal(res.entry.detailsByCourse[0]!.markdown, "New structured note.");
+	});
+});
+
+test("D2: safe bidirectional canonical<->alias cross-dedup, intra-batch dedup, monotonicity, and atomic rollback", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// Direction 2a: existing aliases contain incoming canonical term
+		await store.upsert({
+			term: "Jelz\u0151kar\u00f3k",
+			aliases: ["Jelz\u0151kar\u00f3", "Signposting"],
+			quickSummary: "User-crafted summary for signposting.",
+			summaryOrigin: "user",
+			muted: true,
+			courseTag: "Communication",
+			detail: "Initial note.",
+			source: { chatId: "chat-1", messageId: "m1" },
+		});
+		const merged2a = await store.upsert({
+			term: "Jelz\u0151kar\u00f3",
+			quickSummary: "LLM summary must not overwrite user.",
+			summaryOrigin: "llm",
+			courseTag: "Communication",
+			detail: "Second chat note.",
+			source: { chatId: "chat-2", messageId: "m2" },
+		});
+		assert.equal(merged2a.created, false);
+		assert.equal(store.count, 1);
+		assert.equal(merged2a.entry.slug, "jelzokarok");
+		assert.equal(merged2a.entry.term, "Jelz\u0151kar\u00f3k");
+		assert.equal(merged2a.entry.quickSummary, "User-crafted summary for signposting.");
+		assert.equal(merged2a.entry.summaryOrigin, "user");
+		assert.equal(merged2a.entry.muted, true, "muted flag must be preserved across cross-merge");
+		assert.equal(merged2a.entry.sources.length, 2);
+		assert.ok(merged2a.entry.detailsByCourse[0]!.markdown.includes("Second chat note."));
+
+		// Direction 2b: incoming aliases contain existing canonical term (even with preserveExistingSummary: false)
+		await store.upsert({
+			term: "Calgary-Cambridge Guide",
+			aliases: [],
+			quickSummary: "Structured consultation guide.",
+			summaryOrigin: "llm",
+		});
+		const merged2b = await store.upsert({
+			term: "Calgary-Cambridge-modell",
+			aliases: ["Calgary-Cambridge Guide"],
+			quickSummary: "Updated consultation guide summary.",
+			summaryOrigin: "llm",
+			preserveExistingSummary: false,
+		});
+		assert.equal(merged2b.created, false);
+		assert.equal(store.count, 2);
+		assert.equal(merged2b.entry.slug, "calgary-cambridge-guide");
+		assert.equal(merged2b.entry.term, "Calgary-Cambridge Guide");
+		assert.ok(
+			merged2b.entry.aliases.includes("Calgary-Cambridge-modell"),
+			"incoming variant term must be added to aliases even when preserveExistingSummary is false",
+		);
+
+		// Atomic rollback when item 2 fails after item 1 cross-merges into existing entry
+		const beforeRollback = store.get("calgary-cambridge-guide")!;
+		await assert.rejects(
+			() =>
+				store.upsertBatch([
+					{
+						term: "Calgary-Cambridge-modell",
+						aliases: ["Calgary-Cambridge Guide"],
+						quickSummary: "Should be rolled back.",
+						detail: "Transient detail.",
+						courseTag: "Communication",
+					},
+					{
+						term: "",
+						quickSummary: "Invalid empty term forces rollback.",
+					},
+				]),
+			/Term must be a non-empty string/,
+		);
+		const afterRollback = store.get("calgary-cambridge-guide")!;
+		assert.deepEqual(afterRollback, beforeRollback, "failed upsertBatch must fully roll back cross-merged entry");
+
+		// Intra-batch dedup: canonical<->alias and typographical en-dash variants inside a single upsertBatch
+		const batchDir = path.join(dir, "intra-batch");
+		const batchStore = new GlossaryStore(batchDir);
+		batchStore.load();
+
+		const batch1 = await batchStore.upsertBatch([
+			{ term: "Jelz\u0151kar\u00f3k", aliases: ["Jelz\u0151kar\u00f3"], quickSummary: "S1." },
+			{ term: "Jelz\u0151kar\u00f3", quickSummary: "S2." },
+		]);
+		assert.equal(batch1.createdCount, 1);
+		assert.equal(batchStore.count, 1);
+		assert.equal(batch1.entries.length, 1);
+
+		const batchDir2 = path.join(dir, "intra-batch-typo");
+		const batchStore2 = new GlossaryStore(batchDir2);
+		batchStore2.load();
+		const batch2 = await batchStore2.upsertBatch([
+			{ term: "Calgary-Cambridge Guide", quickSummary: "S1." },
+			{ term: "Calgary\u2013Cambridge Guide", quickSummary: "S2." },
+		]);
+		assert.equal(batch2.createdCount, 1);
+		assert.equal(batchStore2.count, 1);
+		assert.equal(batch2.entries.length, 1);
+	});
+});
+
+test("D3: homonym, short-code, 3-surface, sub-phase, bundled-component, ambiguous, explicit-slug, and strictCase non-merge guards", async () => {
+	await withTempDir(async (dir) => {
+		// 1. Short code / homonym: Endoplasmic reticulum (alias ER) + incoming ER -> 2 entries
+		const s1 = new GlossaryStore(path.join(dir, "g1"));
+		s1.load();
+		await s1.upsert({ term: "Endoplasmic reticulum", aliases: ["ER"], quickSummary: "Organelle." });
+		await s1.upsert({ term: "ER", quickSummary: "Emergency room." });
+		assert.equal(s1.count, 2);
+
+		// 2. Reverse 3-surface guard (both directions): short code canonical or incoming must NOT merge
+		const s2a = new GlossaryStore(path.join(dir, "g2a"));
+		s2a.load();
+		await s2a.upsert({ term: "Endoplasmic reticulum", aliases: [], quickSummary: "Organelle." });
+		await s2a.upsert({ term: "ER", aliases: ["Endoplasmic reticulum"], quickSummary: "Short code." });
+		assert.equal(s2a.count, 2, "incoming short code term must not cross-merge via long alias");
+
+		const s2b = new GlossaryStore(path.join(dir, "g2b"));
+		s2b.load();
+		await s2b.upsert({ term: "ER", aliases: ["Endoplasmic reticulum"], quickSummary: "Short code." });
+		await s2b.upsert({ term: "Endoplasmic reticulum", quickSummary: "Organelle." });
+		assert.equal(s2b.count, 2, "existing short code canonical term must not cross-merge via long alias");
+
+		// 3. Shared short-code alias (MI) between distinct concepts -> 2 entries
+		const s3 = new GlossaryStore(path.join(dir, "g3"));
+		s3.load();
+		await s3.upsert({ term: "Myocardial Infarction", aliases: ["MI"], quickSummary: "Cardiac necrosis." });
+		await s3.upsert({ term: "Motivational Interviewing", aliases: ["MI"], quickSummary: "Counseling method." });
+		assert.equal(s3.count, 2);
+
+		// 4. Sub-phase guard: Anafazis (legacy aliases anafazis A/B/III) + Anafazis A & Anafazis III -> 3 entries
+		const s4 = new GlossaryStore(path.join(dir, "g4"));
+		s4.load();
+		await s4.upsert({
+			term: "Anaf\u00e1zis",
+			aliases: ["anaf\u00e1zis A", "anaf\u00e1zis B", "anaf\u00e1zis III"],
+			quickSummary: "Sister chromatid separation stage.",
+		});
+		await s4.upsert({ term: "Anaf\u00e1zis A", quickSummary: "Kinetochore microtubule shortening." });
+		await s4.upsert({ term: "Anaf\u00e1zis III", quickSummary: "Late sub-phase test variant." });
+		assert.equal(s4.count, 3, "distinct sub-phases must never collapse into parent phase");
+
+		// 5. Bundled-component guard: middle & trailing contiguous tokens protected too -> 4 entries
+		const s5 = new GlossaryStore(path.join(dir, "g5"));
+		s5.load();
+		await s5.upsert({
+			term: "Szekurin\u2013szepar\u00e1z\u2013kohezin \u00fatvonal",
+			aliases: ["szekurin", "szepar\u00e1z", "kohezin"],
+			quickSummary: "Anaphase onset regulatory cascade.",
+		});
+		await s5.upsert({ term: "Szekurin", quickSummary: "Separase inhibitor." });
+		await s5.upsert({ term: "Szepar\u00e1z", quickSummary: "Protease cleaving cohesin." });
+		await s5.upsert({ term: "Kohezin", quickSummary: "Ring complex holding sister chromatids." });
+		assert.equal(s5.count, 4, "component terms must not collapse into bundled pathway entry");
+
+		// 6. Ambiguous alias guard: 2 entries share same alias -> incoming does NOT pick blindly
+		const s6 = new GlossaryStore(path.join(dir, "g6"));
+		s6.load();
+		await s6.upsert({ term: "Model Alpha", aliases: ["Common phenomenon"], quickSummary: "First model." });
+		await s6.upsert({ term: "Model Beta", aliases: ["Common phenomenon"], quickSummary: "Second model." });
+		await s6.upsert({ term: "Common phenomenon", quickSummary: "Standalone entry." });
+		assert.equal(s6.count, 3, "ambiguous alias match across >=2 entries must fail safe");
+
+		// 7. Explicit input.slug and strictCase: true never cross-merge
+		const s7 = new GlossaryStore(path.join(dir, "g7"));
+		s7.load();
+		await s7.upsert({
+			term: "Strict Concept",
+			aliases: ["Alternate Label"],
+			strictCase: true,
+			quickSummary: "Case-sensitive entry.",
+		});
+		await s7.upsert({ term: "Alternate Label", quickSummary: "Should stay separate from strictCase entry." });
+		assert.equal(s7.count, 2);
+
+		await s7.upsert({
+			term: "Flexible Concept",
+			aliases: ["Explicit Slug Variant"],
+			quickSummary: "Regular entry.",
+		});
+		await s7.upsert({
+			slug: "explicit-slug-variant",
+			term: "Explicit Slug Variant",
+			quickSummary: "Explicit slug bypasses cross-dedup.",
+		});
+		assert.equal(s7.count, 4);
+
+		await s7.upsert({
+			term: "Incoming Strict",
+			aliases: ["Flexible Concept"],
+			strictCase: true,
+			quickSummary: "Incoming strictCase bypasses cross-dedup.",
+		});
+		assert.equal(s7.count, 5);
+	});
+});
