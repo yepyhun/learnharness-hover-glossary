@@ -34,6 +34,7 @@ import {
 	clampMarkdown,
 	clampText,
 	foldText,
+	hasPolarityEdgeSign,
 	isForbiddenKey,
 	slugifyTerm,
 	toIndexItem,
@@ -72,6 +73,7 @@ function isSafeCrossSurface(surface: string): boolean {
 	const trimmed = surface.replace(/\s+/g, " ").trim();
 	if (!trimmed) return false;
 	if (isStrictCodeTerm(trimmed)) return false;
+	if (hasPolarityEdgeSign(trimmed)) return false;
 	return foldText(trimmed).length >= CROSS_DEDUP_MIN_FOLDED_LEN;
 }
 
@@ -770,7 +772,13 @@ export class GlossaryStore {
 		const entries = Object.values(this.data.entries);
 
 		// Tier 1: legacy canonical slug match (0 FP, all lengths — catches pre-v1.1.0 typographical hash slugs)
-		const legacyMatches = entries.filter((entry) => safeSlug(entry.term) === incomingSlug);
+		const incomingHasPolarityEdge = hasPolarityEdgeSign(rawTermTrimmed);
+		const incomingFolded = foldText(rawTermTrimmed);
+		const legacyMatches = entries.filter(
+			(entry) =>
+				safeSlug(entry.term) === incomingSlug &&
+				(!(incomingHasPolarityEdge || hasPolarityEdgeSign(entry.term)) || foldText(entry.term) === incomingFolded),
+		);
 		if (legacyMatches.length === 1) {
 			return { entry: legacyMatches[0]!, crossMatched: true };
 		}

@@ -324,10 +324,18 @@ function shortStableHash(input: string): string {
 	return hex;
 }
 
+/** Matches leading or trailing polarity/charge signs (+, -, U+2212) after sub/superscript folding. */
+export const POLARITY_SIGN_EDGE_RE = /^[+\-\u2212]|[+\-\u2212]$/;
+
+export function hasPolarityEdgeSign(surface: string): boolean {
+	return POLARITY_SIGN_EDGE_RE.test(foldText(surface.trim()));
+}
+
 /**
  * Deterministic slug generator:
  * - Diacritic variants fold to identical ASCII slugs (merge duplicates).
- * - Non-ASCII scripts (Greek, CJK, Cyrillic) mint collision-free hash-suffixed slugs.
+ * - Non-ASCII scripts (Greek, CJK, Cyrillic) and leading/trailing polarity/charge signs (+, -, U+2212)
+ *   mint collision-free hash-suffixed slugs.
  * - Never returns prototype-pollution keys (__proto__, constructor, prototype).
  */
 export function slugifyTerm(rawTerm: string): string {
@@ -339,8 +347,9 @@ export function slugifyTerm(rawTerm: string): string {
 		.replace(/^-+|-+$/g, "")
 		.slice(0, MAX_SLUG_LEN - 10);
 	const hasNonAscii = /[^\x00-\x7f]/.test(folded);
+	const hasEdgePolarity = POLARITY_SIGN_EDGE_RE.test(folded);
 	let slug: string;
-	if (hasNonAscii || !asciiBase) {
+	if (hasNonAscii || hasEdgePolarity || !asciiBase) {
 		const hash = shortStableHash(folded);
 		slug = asciiBase ? `${asciiBase}-${hash}` : `term-${hash}`;
 	} else {

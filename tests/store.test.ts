@@ -1503,3 +1503,157 @@ test("D3: homonym, short-code, 3-surface, sub-phase, bundled-component, ambiguou
 		assert.equal(s7.count, 5);
 	});
 });
+
+test("v1.1.1: polarity/charge edge signs (+, -, \u2212) never collide in slugifyTerm, Tier 1, or Tier 2 cross-dedup", async () => {
+	// Direct slug collision guard: opposite polarity/charge edge signs mint distinct slugs
+	assert.notEqual(slugifyTerm("+ v\u00e9g"), slugifyTerm("- v\u00e9g"));
+	assert.notEqual(slugifyTerm("+ v\u00e9g"), slugifyTerm("\u2212 v\u00e9g"));
+	assert.notEqual(slugifyTerm("- v\u00e9g"), slugifyTerm("\u2212 v\u00e9g"));
+	assert.notEqual(slugifyTerm("Ca2+"), slugifyTerm("Ca2-"));
+	assert.equal(slugifyTerm("Ca\u00b2\u207a"), slugifyTerm("Ca2+"));
+
+	await withTempDir(async (dir) => {
+		// 1. Fresh store: "+ vég" (alias "plusz vég") + "− vég" (aliases "- vég", "mínusz vég") -> 2 entries
+		const s1 = new GlossaryStore(path.join(dir, "p1"));
+		s1.load();
+		await s1.upsert({
+			term: "+ v\u00e9g",
+			aliases: ["plusz v\u00e9g", "+-v\u00e9g"],
+			quickSummary: "Fast-growing microtubule/actin plus end.",
+		});
+		await s1.upsert({
+			term: "\u2212 v\u00e9g",
+			aliases: ["- v\u00e9g", "m\u00ednusz v\u00e9g"],
+			quickSummary: "Slow-growing microtubule/actin minus end.",
+		});
+		assert.equal(s1.count, 2, "'+ vég' and '− vég' must never merge");
+
+		// 2. Fresh store: "+ vég" + "- vég" (direct ASCII polarity collision) -> 2 entries
+		const s2 = new GlossaryStore(path.join(dir, "p2"));
+		s2.load();
+		await s2.upsert({
+			term: "+ v\u00e9g",
+			aliases: ["plusz v\u00e9g"],
+			quickSummary: "Plus end.",
+		});
+		await s2.upsert({
+			term: "- v\u00e9g",
+			aliases: ["m\u00ednusz v\u00e9g"],
+			quickSummary: "Minus end.",
+		});
+		assert.equal(s2.count, 2, "'+ vég' and '- vég' must never collide or merge");
+
+		// 3. Fresh store: "+ vég" + "negatív (−) vég" (alias "- vég") -> 2 entries
+		const s3 = new GlossaryStore(path.join(dir, "p3"));
+		s3.load();
+		await s3.upsert({
+			term: "+ v\u00e9g",
+			aliases: ["plusz v\u00e9g"],
+			quickSummary: "Plus end.",
+		});
+		await s3.upsert({
+			term: "negat\u00edv (\u2212) v\u00e9g",
+			aliases: ["- v\u00e9g"],
+			quickSummary: "Negative filament pole.",
+		});
+		assert.equal(s3.count, 2, "'negatív (−) vég' with alias '- vég' must never merge into '+ vég'");
+
+		// 4. Real live legacy disk fixture: pre-v1.1.1 entry { slug: "veg", term: "+ vég" }
+		const legacyDir = path.join(dir, "p4-legacy");
+		fs.mkdirSync(legacyDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(legacyDir, "glossary.json"),
+			JSON.stringify({
+				version: 1,
+				entries: {
+					veg: {
+						slug: "veg",
+						term: "+ v\u00e9g",
+						kind: "concept",
+						aliases: ["plusz v\u00e9g", "+-v\u00e9g"],
+						quickSummary: "Plus end.",
+						detailsByCourse: [],
+						sources: [],
+						muted: false,
+						lookupCount: 1,
+						createdAt: "2026-06-01T00:00:00.000Z",
+						updatedAt: "2026-06-01T00:00:00.000Z",
+					},
+				},
+				watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+			}),
+			"utf8",
+		);
+		const s4 = new GlossaryStore(legacyDir);
+		s4.load();
+		// Same-polarity update still merges cleanly into legacy "veg" via Tier 1
+		const samePolarity = await s4.upsert({
+			term: "+ v\u00e9g",
+			quickSummary: "Updated plus end.",
+			courseTag: "Cell Biology",
+			detail: "GTP-tubulin cap stabilizes plus end.",
+		});
+		assert.equal(samePolarity.created, false);
+		assert.equal(samePolarity.entry.slug, "veg");
+		assert.equal(s4.count, 1);
+
+		// Opposite-polarity incoming entries NEVER merge into legacy "veg"
+		await s4.upsert({
+			term: "\u2212 v\u00e9g",
+			aliases: ["- v\u00e9g", "m\u00ednusz v\u00e9g"],
+			quickSummary: "Minus end anchored at MTOC.",
+		});
+		assert.equal(s4.count, 2, "legacy '+ vég' must not absorb '− vég'");
+
+		await s4.upsert({
+			term: "negat\u00edv (\u2212) v\u00e9g",
+			aliases: ["- v\u00e9g"],
+			quickSummary: "Negative pole.",
+		});
+		assert.equal(s4.count, 3, "legacy '+ vég' must not absorb 'negatív (−) vég'");
+
+		// 5. Safe non-edge polarity term ("pozitív (+) vég" <-> "plusz vég") continues to cross-dedup
+		const s5 = new GlossaryStore(path.join(dir, "p5-safe"));
+		s5.load();
+		await s5.upsert({
+			term: "pozit\u00edv (+) v\u00e9g",
+			aliases: ["plusz v\u00e9g"],
+			quickSummary: "Fast-growing positive pole.",
+		});
+		const mergedSafe = await s5.upsert({
+			term: "plusz v\u00e9g",
+			quickSummary: "Duplicate positive pole.",
+			courseTag: "Cell Biology",
+			detail: "Extra note on plus end.",
+		});
+		assert.equal(mergedSafe.created, false);
+		assert.equal(s5.count, 1, "'pozitív (+) vég' and 'plusz vég' must still safely cross-dedup");
+
+		// 6. Direct isSafeCrossSurface polarity-edge guard proof (kills M2-isSafeCrossSurface in both directions)
+		const s6a = new GlossaryStore(path.join(dir, "p6a-cross-guard"));
+		s6a.load();
+		await s6a.upsert({
+			term: "+ v\u00e9g",
+			aliases: ["plusz v\u00e9g"],
+			quickSummary: "Plus end.",
+		});
+		await s6a.upsert({
+			term: "plusz v\u00e9g",
+			quickSummary: "Standalone plus end.",
+		});
+		assert.equal(s6a.count, 2, "polarity-edge canonical '+ vég' must not cross-merge with alias 'plusz vég'");
+
+		const s6b = new GlossaryStore(path.join(dir, "p6b-cross-guard"));
+		s6b.load();
+		await s6b.upsert({
+			term: "m\u00ednusz v\u00e9g",
+			aliases: ["- v\u00e9g"],
+			quickSummary: "Minus end.",
+		});
+		await s6b.upsert({
+			term: "- v\u00e9g",
+			quickSummary: "Standalone minus end.",
+		});
+		assert.equal(s6b.count, 2, "polarity-edge incoming '- vég' must not cross-merge into 'mínusz vég'");
+	});
+});
