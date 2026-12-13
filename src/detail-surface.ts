@@ -17,6 +17,7 @@ import {
 	MAX_QUICK_SUMMARY_LEN,
 	MAX_TERM_LEN,
 	MOST_LOOKED_UP_THRESHOLD,
+	entryEditFingerprint,
 	formatGlossaryLabel,
 	type GlossaryEntry,
 	type GlossaryKind,
@@ -136,7 +137,7 @@ export function openDetailSurface(
 		}
 
 		if (editing) {
-			renderEditForm(root, currentEntry, ctx, {
+			renderEditForm(root, currentEntry, ctx, signal, {
 				isNew: !currentEntry,
 				labels,
 				onCancel: () => {
@@ -155,6 +156,23 @@ export function openDetailSurface(
 					errorMessage = "";
 					options.onMutated?.();
 					handleRef?.update({ title: saved.term });
+					render(container, signal);
+				},
+				onReloaded: (latest) => {
+					if (signal.aborted) return;
+					if (!latest) {
+						editing = false;
+						currentEntry = null;
+						confirmDelete = false;
+						errorMessage = "This glossary entry was deleted.";
+						render(container, signal);
+						return;
+					}
+					currentEntry = latest;
+					editing = true;
+					confirmDelete = false;
+					errorMessage = "";
+					handleRef?.update({ title: latest.term });
 					render(container, signal);
 				},
 			});
@@ -566,11 +584,13 @@ function renderEditForm(
 	root: HTMLElement,
 	existing: GlossaryEntry | null,
 	ctx: PluginFrontendContext,
+	signal: AbortSignal,
 	callbacks: {
 		isNew: boolean;
 		labels: Readonly<GlossaryUiLabels>;
 		onCancel: () => void;
 		onSaved: (entry: GlossaryEntry) => void;
+		onReloaded: (entry: GlossaryEntry | null) => void;
 	},
 ): void {
 	const { labels } = callbacks;
@@ -692,8 +712,35 @@ function renderEditForm(
 
 	form.appendChild(btnRow);
 
+	let reloadBtn: HTMLButtonElement | null = null;
+	const showReloadLatestButton = () => {
+		if (!existing || reloadBtn) return;
+		reloadBtn = document.createElement("button");
+		reloadBtn.type = "button";
+		reloadBtn.className = "cg-btn";
+		reloadBtn.setAttribute("data-action", "reload-latest");
+		reloadBtn.textContent = "Reload latest";
+		reloadBtn.addEventListener("click", async () => {
+			if (signal.aborted || !reloadBtn) return;
+			try {
+				reloadBtn.disabled = true;
+				const latestRes = await ctx.call<{ entry: GlossaryEntry | null }>("glossary.get", {
+					slug: existing.slug,
+				});
+				if (signal.aborted) return;
+				callbacks.onReloaded(latestRes.entry ?? null);
+			} catch (reloadErr) {
+				if (signal.aborted) return;
+				errorEl.textContent = reloadErr instanceof Error ? reloadErr.message : String(reloadErr);
+				if (reloadBtn) reloadBtn.disabled = false;
+			}
+		});
+		btnRow.appendChild(reloadBtn);
+	};
+
 	form.addEventListener("submit", async (ev) => {
 		ev.preventDefault();
+		if (signal.aborted) return;
 		errorEl.textContent = "";
 		const term = termField.input.value.trim();
 		const quickSummary = summaryInput.value.trim();
@@ -718,7 +765,13 @@ function renderEditForm(
 		const detail = detailField.input.value.trim();
 
 		const payload: GlossaryUpsertInput = {
-			...(existing ? { slug: existing.slug } : {}),
+			...(existing
+				? {
+						slug: existing.slug,
+						expectedUpdatedAt: existing.updatedAt,
+						expectedFingerprint: entryEditFingerprint(existing),
+					}
+				: {}),
 			term,
 			kind: kindSelect.value as GlossaryKind,
 			quickSummary,
@@ -743,11 +796,19 @@ function renderEditForm(
 		try {
 			saveBtn.disabled = true;
 			const res = await ctx.call<{ entry: GlossaryEntry }>("glossary.upsert", payload);
+			if (signal.aborted) return;
 			callbacks.onSaved(res.entry);
 		} catch (err) {
-			errorEl.textContent = (err as Error).message;
+			if (signal.aborted) return;
+			const msg = err instanceof Error ? err.message : String(err);
+			errorEl.textContent = msg;
+			if (existing && /modified concurrently|deleted while editing/i.test(msg)) {
+				showReloadLatestButton();
+			}
 		} finally {
-			saveBtn.disabled = false;
+			if (!signal.aborted) {
+				saveBtn.disabled = false;
+			}
 		}
 	});
 

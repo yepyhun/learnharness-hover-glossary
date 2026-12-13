@@ -188,6 +188,10 @@ export interface GlossaryUpsertInput {
 	preserveExistingSummary?: boolean;
 	/** Replace aliases/processSteps/detailsByCourse instead of merging (manual Edit form). */
 	replaceCollections?: boolean;
+	/** Optimistic concurrency guard: must match existing.updatedAt when editing. */
+	expectedUpdatedAt?: string;
+	/** Optimistic concurrency guard: must match entryEditFingerprint(existing) when editing. */
+	expectedFingerprint?: string;
 }
 
 export interface GlossaryRecordLookupResult {
@@ -265,7 +269,7 @@ const TYPO_QUOTE_RE = /[\u201c\u201d\u201e\u201f]/g;
  * dashes (U+2010..U+2015 -> "-"), apostrophes -> "'", quotes -> '"', NBSP -> " ".
  * Deliberately excludes U+2212 MINUS SIGN and U+00D7 MULTIPLICATION SIGN to preserve scientific hash guards.
  */
-function normalizeTypography(input: string): string {
+export function normalizeTypography(input: string): string {
 	return input
 		.replace(TYPO_DASH_RE, "-")
 		.replace(TYPO_APOSTROPHE_RE, "'")
@@ -309,8 +313,8 @@ export function clampMarkdown(input: string, maxLen: number): string {
 	return `${cleaned.slice(0, maxLen - 1).trimEnd()}\u2026`;
 }
 
-/** Deterministic 8-hex-char FNV-1a hash (pure JS, browser + Node identical). */
-function shortStableHash(input: string): string {
+/** Deterministic 16-hex-char (64-bit) FNV-1a hash (pure JS, browser + Node identical). */
+function stableHash64(input: string): string {
 	let h1 = 0x811c9dc5;
 	let h2 = 0x811c9dc5 ^ 0x9e3779b9;
 	for (let i = 0; i < input.length; i++) {
@@ -320,8 +324,64 @@ function shortStableHash(input: string): string {
 		h2 ^= c + i;
 		h2 = Math.imul(h2, 0x01000193);
 	}
-	const hex = ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")).slice(0, 8);
-	return hex;
+	return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+/** Deterministic 8-hex-char FNV-1a hash (pure JS, browser + Node identical). */
+function shortStableHash(input: string): string {
+	return stableHash64(input).slice(0, 8);
+}
+
+/**
+ * Deterministic collision-disambiguated slug guaranteed <= MAX_SLUG_LEN (96)
+ * even with fallback suffixes ("-2", "-3", ...).
+ */
+export function disambiguateSlug(baseSlug: string, identityKey: string, suffix = ""): string {
+	const hash8 = shortStableHash(identityKey);
+	const cleanSuffix = suffix.slice(0, Math.max(0, MAX_SLUG_LEN - 10));
+	const maxPrefixLen = Math.max(1, MAX_SLUG_LEN - 9 - cleanSuffix.length);
+	const trimmedBase = baseSlug.trim().slice(0, maxPrefixLen).replace(/-+$/g, "") || "term";
+	let slug = `${trimmedBase}-${hash8}${cleanSuffix}`;
+	if (isForbiddenKey(slug)) {
+		const safePrefixMax = Math.max(1, MAX_SLUG_LEN - 14 - cleanSuffix.length);
+		slug = `term-${trimmedBase.slice(0, safePrefixMax)}-${hash8}${cleanSuffix}`;
+	}
+	return slug.slice(0, MAX_SLUG_LEN);
+}
+
+/**
+ * Deterministic 64-bit edit fingerprint covering user-editable and extractor-merged content fields.
+ * Deliberately excludes lookupCount, lastLookedUpAt, and sources so silent hover lookups
+ * never trigger false optimistic-concurrency conflicts.
+ */
+export function entryEditFingerprint(
+	entry: Pick<
+		GlossaryEntry,
+		| "term"
+		| "kind"
+		| "aliases"
+		| "strictCase"
+		| "quickSummary"
+		| "summaryOrigin"
+		| "processSteps"
+		| "detailsByCourse"
+		| "muted"
+		| "updatedAt"
+	>,
+): string {
+	const canonical = JSON.stringify({
+		term: entry.term,
+		kind: entry.kind,
+		aliases: entry.aliases,
+		strictCase: entry.strictCase ?? null,
+		quickSummary: entry.quickSummary,
+		summaryOrigin: entry.summaryOrigin ?? null,
+		processSteps: entry.processSteps ?? [],
+		detailsByCourse: entry.detailsByCourse.map((d) => [d.courseTag, d.markdown]),
+		muted: entry.muted,
+		updatedAt: entry.updatedAt,
+	});
+	return stableHash64(canonical);
 }
 
 /** Matches leading or trailing polarity/charge signs (+, -, U+2212) after sub/superscript folding. */

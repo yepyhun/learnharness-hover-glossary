@@ -14,6 +14,7 @@ import type {
 } from "learnharness-plugin-api";
 import {
 	GlossaryExtractor,
+	MAX_DELTA_CHARS,
 	MAX_EXISTING_CONTEXT_CHARS,
 	MAX_EXISTING_CONTEXT_ENTRIES,
 	buildExistingGlossaryContext,
@@ -1488,5 +1489,285 @@ test("v1.1.0 integration: 2-chat cross-dedup passes <existing_glossary> and merg
 		);
 
 		extractor.dispose();
+	});
+});
+
+test("v1.2.0 D3 (B3): budgeted delta batching, >12k main & side turn chunking, clamped headers, failure watermark safety, and bounded re-queue", async () => {
+	await withTempDir(async (dir) => {
+		// 1. 13,000-char main turn + 2 unseen normal main turns + unseen side-chat thread with long quotes/ids/title
+		const store1 = new GlossaryStore(path.join(dir, "d3-1"));
+		store1.load();
+		// Mark chat as already seeded with watermark 1 so we test Stage 3 directly
+		await store1.updateWatermarks({ chatId: "chat-big", seededAt: "2026-09-01T00:00:00.000Z", chatMessageCount: 1 });
+
+		const bigWord = "Mitochondrial oxidative phosphorylation pathway ";
+		const bigTurn1 = `${bigWord.repeat(275)}END_OF_TURN_ONE_MARKER`; // ~13,200 chars
+		assert.ok(bigTurn1.length > MAX_DELTA_CHARS);
+
+		const longTitle = `VeryLongSessionTitle_${"T".repeat(250)}`;
+		const longMsgId = `msg_${"M".repeat(150)}`;
+		const longThreadId = `thread_${"H".repeat(150)}`;
+		const longQuote = `Quote_${"Q".repeat(600)}`;
+
+		const session1: ChatRecord = {
+			id: "chat-big",
+			title: longTitle,
+			createdAt: "2026-09-01T09:00:00.000Z",
+			updatedAt: "2026-09-01T09:10:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Opening prompt." },
+				{ id: longMsgId, role: "assistant", content: [{ type: "text", text: bigTurn1 }] },
+				{ id: "m2", role: "user", content: "TURN_TWO_MARKER: What is Ubiquinone?" },
+				{ id: "m3", role: "assistant", content: [{ type: "text", text: "TURN_THREE_MARKER: Cytochrome c shuttles electrons." }] },
+			],
+			sideChats: [
+				{
+					id: longThreadId,
+					anchor: { messageId: "m3", partId: "m3-t0", blockIndex: 0, blockText: `Anchor_${"A".repeat(400)}` },
+					open: true,
+					createdAt: "2026-09-01T09:08:00.000Z",
+					messages: [
+						{
+							id: "sm1",
+							role: "user",
+							text: "SIDE_CHAT_MARKER: Explain Complex IV.",
+							quotes: [longQuote],
+							at: "2026-09-01T09:08:00.000Z",
+						},
+					],
+				},
+			],
+		};
+
+		const seenPayloads: string[] = [];
+		const watermarkSnapshots: Array<{ main: number; side: number }> = [];
+		let updates1 = 0;
+
+		const ext1 = new GlossaryExtractor({
+			store: store1,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-big" ? session1 : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async (req) => {
+					const content = String(req.context.messages[0]!.content);
+					const m = /<source_data>\n([\s\S]*)\n<\/source_data>/.exec(content);
+					const payload = m?.[1] ?? content;
+					seenPayloads.push(payload);
+					watermarkSnapshots.push({
+						main: store1.getChatMessageWatermark("chat-big"),
+						side: store1.getSideChatWatermark("chat-big", longThreadId),
+					});
+					return okJsonResponse({
+						entries: [
+							{
+								term: `BatchConcept${seenPayloads.length}`,
+								kind: "concept",
+								quickSummary: `Extracted from batch ${seenPayloads.length}.`,
+							},
+						],
+					});
+				},
+			},
+			signal: new AbortController().signal,
+			onUpdated: () => {
+				updates1++;
+			},
+			debounceMs: 5,
+		});
+
+		await ext1.runChatNow("chat-big");
+		await ext1.waitForIdle();
+		ext1.dispose();
+
+		assert.ok(seenPayloads.length >= 3, `expected >= 3 delta batches (2 chunks for 13k turn + remaining turns), got ${seenPayloads.length}`);
+		for (const p of seenPayloads) {
+			assert.ok(p.length <= MAX_DELTA_CHARS, `every delta payload must be <= ${MAX_DELTA_CHARS}, got ${p.length}`);
+		}
+		const joinedAll = seenPayloads.join("\n");
+		assert.ok(joinedAll.includes("END_OF_TURN_ONE_MARKER"), "tail of >12k turn 1 must be extracted without truncation loss");
+		assert.ok(joinedAll.includes("TURN_TWO_MARKER"), "turn 2 after >12k turn 1 must not be skipped");
+		assert.ok(joinedAll.includes("TURN_THREE_MARKER"), "turn 3 after >12k turn 1 must not be skipped");
+		assert.ok(joinedAll.includes("SIDE_CHAT_MARKER"), "side-chat turn must not be skipped");
+		// During chunk 2 of turn 1, main watermark must NOT have advanced past index 1 yet!
+		assert.equal(watermarkSnapshots[1]!.main, 1, "turn 1 watermark must not advance until final chunk completes");
+		assert.equal(store1.getChatMessageWatermark("chat-big"), 4);
+		assert.equal(store1.getSideChatWatermark("chat-big", longThreadId), 1);
+		assert.ok(updates1 >= 1);
+
+		// 2. Packed main turn + overflowing >12k turn commits main turn FIRST, then chunks overflowing turn;
+		//    if batch 2 fails, remaining turns stay unconsumed AND chat is NOT infinite-requeued!
+		const store2 = new GlossaryStore(path.join(dir, "d3-2"));
+		store2.load();
+		await store2.updateWatermarks({ chatId: "chat-fail-mid", seededAt: "2026-09-01T00:00:00.000Z", chatMessageCount: 1 });
+
+		const session2: ChatRecord = {
+			id: "chat-fail-mid",
+			title: "Mid-batch failure test",
+			createdAt: "2026-09-01T09:00:00.000Z",
+			updatedAt: "2026-09-01T09:10:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Opening." },
+				{ id: "m1", role: "assistant", content: [{ type: "text", text: "NORMAL_TURN_1_PACKED" }] },
+				{ id: "m2", role: "assistant", content: [{ type: "text", text: `${"Oversized payload ".repeat(750)}OVERSIZED_TAIL` }] },
+				{ id: "m3", role: "user", content: "TURN_3_AFTER_FAILURE" },
+			],
+			sideChats: [],
+		};
+
+		let calls2 = 0;
+		const payloads2: string[] = [];
+		const ext2 = new GlossaryExtractor({
+			store: store2,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-fail-mid" ? session2 : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async (req) => {
+					calls2++;
+					payloads2.push(String(req.context.messages[0]!.content));
+					if (calls2 === 1) {
+						return okJsonResponse({
+							entries: [{ term: "TurnOneConcept", kind: "concept", quickSummary: "Committed in batch 1." }],
+						});
+					}
+					return { role: "assistant", stopReason: "error", content: [] };
+				},
+			},
+			signal: new AbortController().signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		await ext2.runChatNow("chat-fail-mid");
+		await ext2.waitForIdle();
+		ext2.dispose();
+
+		assert.equal(calls2, 2, "must stop after batch 2 failure without re-queue storm");
+		assert.ok(payloads2[0]!.includes("NORMAL_TURN_1_PACKED"));
+		assert.equal(payloads2[0]!.includes("Oversized payload"), false, "overflowing turn 2 must NOT be chunked inside non-empty batch 1");
+		assert.equal(store2.getChatMessageWatermark("chat-fail-mid"), 2, "watermark must advance ONLY for batch 1 (index 1 consumed -> count 2), leaving m2 & m3 unconsumed");
+		assert.ok(store2.get("turnoneconcept"));
+
+		// 3. Pathological 100k-char turn is capped at MAX_OVERSIZED_TURN_CHUNKS (3) without deadlocking turn 2,
+		//    and oversized >12k side-chat turn chunks cleanly via DeltaChunkCursor!
+		const store3 = new GlossaryStore(path.join(dir, "d3-3"));
+		store3.load();
+		await store3.updateWatermarks({ chatId: "chat-100k", seededAt: "2026-09-01T00:00:00.000Z", chatMessageCount: 1 });
+
+		const session3: ChatRecord = {
+			id: "chat-100k",
+			title: "Pathological Paste",
+			createdAt: "2026-09-01T09:00:00.000Z",
+			updatedAt: "2026-09-01T09:10:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Open." },
+				{ id: "m1", role: "assistant", content: [{ type: "text", text: "X".repeat(100_000) }] },
+				{ id: "m2", role: "user", content: "AFTER_100K_MAIN_TURN" },
+			],
+			sideChats: [
+				{
+					id: "s-huge",
+					anchor: { messageId: "m2", partId: "m2-t0", blockIndex: 0, blockText: "Anchor" },
+					open: true,
+					createdAt: "2026-09-01T09:09:00.000Z",
+					messages: [
+						{ id: "sm1", role: "assistant", text: `${"SideData ".repeat(1600)}SIDE_OVERSIZED_TAIL`, at: "2026-09-01T09:09:00.000Z" },
+						{ id: "sm2", role: "user", text: "SIDE_FOLLOWUP_TURN", at: "2026-09-01T09:09:05.000Z" },
+					],
+				},
+			],
+		};
+
+		const payloads3: string[] = [];
+		const ext3 = new GlossaryExtractor({
+			store: store3,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-100k" ? session3 : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => makeCatalog(),
+				complete: async (req) => {
+					const content = String(req.context.messages[0]!.content);
+					const m = /<source_data>\n([\s\S]*)\n<\/source_data>/.exec(content);
+					payloads3.push(m?.[1] ?? content);
+					return okJsonResponse({ entries: [] });
+				},
+			},
+			signal: new AbortController().signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+
+		await ext3.runChatNow("chat-100k");
+		await ext3.waitForIdle();
+		ext3.dispose();
+
+		// 3 chunks for 100k m1 + 1 batch for m2 + 2 chunks for huge sm1 + 1 batch for sm2 => <= 7 calls total (not 10+)
+		assert.ok(payloads3.length <= 7, `100k turn must be capped at 3 chunks, got ${payloads3.length} total batches`);
+		for (const p of payloads3) {
+			assert.ok(p.length <= MAX_DELTA_CHARS, `chunked payload exceeded MAX_DELTA_CHARS: ${p.length}`);
+		}
+		const joined3 = payloads3.join("\n");
+		assert.ok(joined3.includes("AFTER_100K_MAIN_TURN"), "turn after 100k paste must still be extracted");
+		assert.ok(joined3.includes("SIDE_OVERSIZED_TAIL"), "oversized side-chat tail must be extracted via side DeltaChunkCursor");
+		assert.ok(joined3.includes("SIDE_FOLLOWUP_TURN"), "side-chat follow-up turn must be extracted");
+		assert.equal(store3.getChatMessageWatermark("chat-100k"), 3);
+		assert.equal(store3.getSideChatWatermark("chat-100k", "s-huge"), 2);
+
+		// 4. Unconfigured catalog on batch 2 stops cleanly without infinite re-queue
+		const store4 = new GlossaryStore(path.join(dir, "d3-4"));
+		store4.load();
+		await store4.updateWatermarks({ chatId: "chat-unconf", seededAt: "2026-09-01T00:00:00.000Z", chatMessageCount: 1 });
+		const session4: ChatRecord = {
+			id: "chat-unconf",
+			title: "Unconfigured Mid-Run",
+			createdAt: "2026-09-01T09:00:00.000Z",
+			updatedAt: "2026-09-01T09:10:00.000Z",
+			messages: [
+				{ id: "m0", role: "user", content: "Open." },
+				{ id: "m1", role: "assistant", content: [{ type: "text", text: "A".repeat(13_000) }] },
+				{ id: "m2", role: "user", content: "Follow-up turn." },
+			],
+			sideChats: [],
+		};
+		let catalogCalls4 = 0;
+		const ext4 = new GlossaryExtractor({
+			store: store4,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: (id) => (id === "chat-unconf" ? session4 : null),
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => {
+					catalogCalls4++;
+					return catalogCalls4 === 1
+						? makeCatalog()
+						: makeCatalog({ providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: false }] });
+				},
+				complete: async () => okJsonResponse({ entries: [] }),
+			},
+			signal: new AbortController().signal,
+			onUpdated: () => undefined,
+			debounceMs: 5,
+		});
+		await ext4.runChatNow("chat-unconf");
+		await ext4.waitForIdle();
+		ext4.dispose();
+		assert.equal(catalogCalls4, 2, "unconfigured status on chunk 2 must halt cleanly without re-queue loop");
+		assert.equal(store4.getChatMessageWatermark("chat-unconf"), 1, "uncompleted chunked turn watermark must remain at 1");
 	});
 });

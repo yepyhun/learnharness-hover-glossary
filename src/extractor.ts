@@ -23,6 +23,7 @@ import type {
 import { createGlossaryMatcher } from "./matcher.ts";
 import type { GlossaryStore } from "./store.ts";
 import {
+	MAX_CHAT_TITLE_LEN,
 	MAX_DETAIL_MARKDOWN_LEN,
 	MAX_EXCERPT_LEN,
 	MAX_QUICK_SUMMARY_LEN,
@@ -42,6 +43,10 @@ import {
 export const CLAUDE_CODE_PROVIDER = "claude-code";
 export const DEFAULT_DEBOUNCE_MS = 1500;
 export const MAX_DELTA_CHARS = 12_000;
+export const MAX_OVERSIZED_TURN_CHUNKS = 3;
+export const MAX_DELTA_BATCHES_PER_RUN = 6;
+const MAX_DELTA_ID_LEN = 64;
+const MAX_SIDE_QUOTES_LEN = 400;
 export const MAX_PRESEED_ENTRIES = 15;
 export const MAX_DELTA_ENTRIES = 12;
 export const MAX_EXISTING_CONTEXT_ENTRIES = 80;
@@ -528,89 +533,296 @@ function buildPreseedPayload(session: ChatRecord): string {
 	return sections.join("\n\n").slice(0, MAX_DELTA_CHARS);
 }
 
+type DeltaChunkCursor =
+	| { kind: "main"; msgIndex: number; charOffset: number; chunkIndex: number }
+	| { kind: "side"; threadKey: string; msgIndex: number; charOffset: number; chunkIndex: number };
+
 interface DeltaPayloadResult {
 	text: string;
 	nextChatMessageCount: number;
 	nextSideChatCounts: Record<string, number>;
 	hasNewRawMessages: boolean;
+	hasMore: boolean;
+	nextChunkCursor: DeltaChunkCursor | null;
 	latestMessageId?: string;
 }
 
-function buildDeltaPayload(session: ChatRecord, store: GlossaryStore): DeltaPayloadResult {
+const MAIN_DELTA_SECTION_HEADER = "New main-chat turns:\n";
+const SIDE_DELTA_SECTION_HEADER =
+	"New side-chat clarification Q&As (capture substantive domain terms/processes queried by the learner; skip bare everyday words):\n";
+
+function sliceChunkWithProgress(
+	body: string,
+	charOffset: number,
+	bodyBudget: number,
+): { chunk: string; chunkEnd: number } {
+	const safeBudget = Math.max(1, bodyBudget);
+	const hardEnd = Math.min(body.length, charOffset + safeBudget);
+	let chunkEnd = hardEnd;
+	if (hardEnd < body.length) {
+		const snapFloor = charOffset + Math.floor(safeBudget * 0.8);
+		for (let i = hardEnd - 1; i > snapFloor; i--) {
+			const ch = body[i]!;
+			if (ch === "\n" || ch === " " || ch === "\t") {
+				chunkEnd = i + 1;
+				break;
+			}
+		}
+	}
+	if (chunkEnd <= charOffset) {
+		chunkEnd = Math.min(body.length, charOffset + 1);
+	}
+	return {
+		chunk: body.slice(charOffset, chunkEnd).trimEnd(),
+		chunkEnd,
+	};
+}
+
+function hasUnseenSideMessages(
+	session: ChatRecord,
+	store: GlossaryStore,
+	excludeThreadKey?: string,
+): boolean {
+	for (const thread of session.sideChats ?? []) {
+		if (!thread?.id || isForbiddenKey(thread.id)) continue;
+		const key = `${session.id}:${thread.id}`;
+		if (excludeThreadKey && key === excludeThreadKey) continue;
+		const settledCount = (thread.messages ?? []).filter((m) => !m.pending).length;
+		if (settledCount > store.getSideChatWatermark(session.id, thread.id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function buildDeltaPayload(
+	session: ChatRecord,
+	store: GlossaryStore,
+	chunkCursor: DeltaChunkCursor | null = null,
+): DeltaPayloadResult {
 	const prevChatCount = store.getChatMessageWatermark(session.id);
 	const allMessages = session.messages ?? [];
-	const nextChatMessageCount = allMessages.length;
-	const newMainMessages = nextChatMessageCount > prevChatCount
-		? allMessages.slice(prevChatCount)
-		: [];
+	let consumedChatCount = prevChatCount;
+	const nextSideChatCounts: Record<string, number> = Object.create(null) as Record<string, number>;
 
-	const sections: string[] = [];
+	const safeTitle = clampText(session.title || "", MAX_CHAT_TITLE_LEN);
+	const docHeader = `Session title: ${safeTitle}\n\n`;
+
+	const mainLines: string[] = [];
+	let mainChars = 0;
+	const sideLines: string[] = [];
+	let sideChars = 0;
+
 	let latestMessageId: string | undefined;
-	let hasNewRawMessages = newMainMessages.length > 0;
+	let hasNewRawMessages = false;
+	let hasMore = false;
+	let nextChunkCursor: DeltaChunkCursor | null = null;
 
-	if (newMainMessages.length > 0) {
-		const lines: string[] = [];
-		for (const msg of newMainMessages) {
+	// 1. Main-chat turns (skipped when resuming an in-progress side-chat chunk cursor)
+	if (chunkCursor?.kind !== "side" && allMessages.length > prevChatCount) {
+		hasNewRawMessages = true;
+		for (let idx = prevChatCount; idx < allMessages.length; idx++) {
+			const msg = allMessages[idx]!;
 			const body = extractMessageText(msg);
-			if (!body) continue;
-			latestMessageId = msg.id;
+			if (!body) {
+				consumedChatCount = idx + 1;
+				continue;
+			}
 			const roleLabel = msg.role === "user" ? "Learner" : "Tutor";
-			lines.push(`[${roleLabel} #${msg.id}]: ${body}`);
-		}
-		if (lines.length > 0) {
-			sections.push(`New main-chat turns:\n${lines.join("\n\n")}`);
+			const safeMsgId = clampText(String(msg.id ?? ""), MAX_DELTA_ID_LEN);
+			const prefix = `[${roleLabel} #${safeMsgId}]: `;
+			const fullLine = `${prefix}${body}`;
+
+			const activeMainCursor =
+				chunkCursor?.kind === "main" && chunkCursor.msgIndex === idx ? chunkCursor : null;
+			const sep = mainLines.length > 0 ? 2 : 0;
+			const projectedLen =
+				docHeader.length + MAIN_DELTA_SECTION_HEADER.length + mainChars + sep + fullLine.length;
+
+			if (!activeMainCursor && projectedLen <= MAX_DELTA_CHARS) {
+				mainLines.push(fullLine);
+				mainChars += sep + fullLine.length;
+				consumedChatCount = idx + 1;
+				latestMessageId = msg.id;
+				continue;
+			}
+
+			// Overflow: if batch already has packed content, stop and commit it first
+			if (mainLines.length > 0 || sideLines.length > 0) {
+				hasMore = true;
+				break;
+			}
+
+			// Oversized single main turn on an empty batch -> bounded forward-progress chunk
+			const curOffset = activeMainCursor ? activeMainCursor.charOffset : 0;
+			const curChunkIdx = activeMainCursor ? activeMainCursor.chunkIndex : 0;
+			const overhead = docHeader.length + MAIN_DELTA_SECTION_HEADER.length + prefix.length;
+			const bodyBudget = Math.max(1, MAX_DELTA_CHARS - overhead);
+			const { chunk, chunkEnd } = sliceChunkWithProgress(body, curOffset, bodyBudget);
+			const chunkLine = `${prefix}${chunk}`;
+			mainLines.push(chunkLine);
+			mainChars += chunkLine.length;
+			latestMessageId = msg.id;
+
+			if (chunkEnd < body.length && curChunkIdx + 1 < MAX_OVERSIZED_TURN_CHUNKS) {
+				consumedChatCount = idx;
+				nextChunkCursor = {
+					kind: "main",
+					msgIndex: idx,
+					charOffset: chunkEnd,
+					chunkIndex: curChunkIdx + 1,
+				};
+				hasMore = true;
+			} else {
+				consumedChatCount = idx + 1;
+				nextChunkCursor = null;
+				hasMore = idx + 1 < allMessages.length || hasUnseenSideMessages(session, store);
+			}
+			break;
 		}
 	}
 
-	const nextSideChatCounts: Record<string, number> = Object.create(null) as Record<string, number>;
-	const sideLines: string[] = [];
-	for (const thread of session.sideChats ?? []) {
-		if (!thread?.id || isForbiddenKey(thread.id)) continue;
-		// Only count settled messages (skip pending assistant placeholders)
-		const settledMessages = (thread.messages ?? []).filter((m) => !m.pending);
-		const prevCount = store.getSideChatWatermark(session.id, thread.id);
-		if (settledMessages.length <= prevCount) continue;
+	// 2. Side-chat turns (only when main packing did not overflow)
+	if (!hasMore) {
+		const baseMainLen = mainLines.length > 0 ? MAIN_DELTA_SECTION_HEADER.length + mainChars : 0;
+		const projectedTotalWithSide = (projectedSideChars: number): number => {
+			if (projectedSideChars === 0) {
+				return mainLines.length > 0 ? docHeader.length + baseMainLen : 0;
+			}
+			const between = mainLines.length > 0 ? 2 : 0;
+			return docHeader.length + baseMainLen + between + SIDE_DELTA_SECTION_HEADER.length + projectedSideChars;
+		};
 
-		hasNewRawMessages = true;
-		const key = `${session.id}:${thread.id}`;
-		nextSideChatCounts[key] = settledMessages.length;
-		const deltaSide = settledMessages.slice(prevCount);
-		const quotePreview = thread.anchor?.blockText
-			? clampText(thread.anchor.blockText, 240)
-			: "";
-		const formatted = deltaSide
-			.map((m) => {
-				const quotes = m.quotes?.length ? ` (quotes: ${m.quotes.join(" | ")})` : "";
-				return `${m.role === "user" ? "Side-Q" : "Side-A"}${quotes}: ${m.text.trim()}`;
-			})
-			.join("\n");
-		if (formatted.trim()) {
-			sideLines.push(
-				quotePreview
-					? `Side thread ${thread.id} [context: ${quotePreview}]:\n${formatted}`
-					: `Side thread ${thread.id}:\n${formatted}`,
-			);
-			if (!latestMessageId && thread.anchor?.messageId) {
-				latestMessageId = thread.anchor.messageId;
+		let stoppedSide = false;
+		for (const thread of session.sideChats ?? []) {
+			if (!thread?.id || isForbiddenKey(thread.id)) continue;
+			const settledMessages = (thread.messages ?? []).filter((m) => !m.pending);
+			const prevCount = store.getSideChatWatermark(session.id, thread.id);
+			if (settledMessages.length <= prevCount) continue;
+
+			const key = `${session.id}:${thread.id}`;
+			if (chunkCursor?.kind === "side" && chunkCursor.threadKey !== key) {
+				continue;
+			}
+
+			hasNewRawMessages = true;
+			const safeThreadId = clampText(String(thread.id), MAX_DELTA_ID_LEN);
+			const quotePreview = thread.anchor?.blockText ? clampText(thread.anchor.blockText, 240) : "";
+			const threadHeader = quotePreview
+				? `Side thread ${safeThreadId} [context: ${quotePreview}]:\n`
+				: `Side thread ${safeThreadId}:\n`;
+
+			let consumedThreadCount = prevCount;
+			const threadMsgLines: string[] = [];
+			let threadMsgChars = 0;
+			const blockSep = sideLines.length > 0 ? 2 : 0;
+
+			for (let mIdx = prevCount; mIdx < settledMessages.length; mIdx++) {
+				const m = settledMessages[mIdx]!;
+				const body = (m.text ?? "").trim();
+				if (!body) {
+					consumedThreadCount = mIdx + 1;
+					continue;
+				}
+				const rawQuotes = m.quotes?.length ? clampText(m.quotes.join(" | "), MAX_SIDE_QUOTES_LEN) : "";
+				const quotesPart = rawQuotes ? ` (quotes: ${rawQuotes})` : "";
+				const msgPrefix = `${m.role === "user" ? "Side-Q" : "Side-A"}${quotesPart}: `;
+				const fullMsgLine = `${msgPrefix}${body}`;
+
+				const activeSideCursor =
+					chunkCursor?.kind === "side" &&
+					chunkCursor.threadKey === key &&
+					chunkCursor.msgIndex === mIdx
+						? chunkCursor
+						: null;
+
+				const nextThreadMsgChars =
+					threadMsgLines.length === 0 ? fullMsgLine.length : threadMsgChars + 1 + fullMsgLine.length;
+				const nextSideChars = sideChars + blockSep + threadHeader.length + nextThreadMsgChars;
+
+				if (!activeSideCursor && projectedTotalWithSide(nextSideChars) <= MAX_DELTA_CHARS) {
+					threadMsgLines.push(fullMsgLine);
+					threadMsgChars = nextThreadMsgChars;
+					consumedThreadCount = mIdx + 1;
+					if (!latestMessageId && thread.anchor?.messageId) {
+						latestMessageId = thread.anchor.messageId;
+					}
+					continue;
+				}
+
+				// Overflow: commit already packed main/side items first
+				if (mainLines.length > 0 || sideLines.length > 0 || threadMsgLines.length > 0) {
+					hasMore = true;
+					stoppedSide = true;
+					break;
+				}
+
+				// Oversized single side-chat message on an empty batch -> bounded forward-progress chunk
+				const curOffset = activeSideCursor ? activeSideCursor.charOffset : 0;
+				const curChunkIdx = activeSideCursor ? activeSideCursor.chunkIndex : 0;
+				const overhead =
+					docHeader.length + SIDE_DELTA_SECTION_HEADER.length + threadHeader.length + msgPrefix.length;
+				const bodyBudget = Math.max(1, MAX_DELTA_CHARS - overhead);
+				const { chunk, chunkEnd } = sliceChunkWithProgress(body, curOffset, bodyBudget);
+				const chunkMsgLine = `${msgPrefix}${chunk}`;
+				threadMsgLines.push(chunkMsgLine);
+				threadMsgChars = chunkMsgLine.length;
+				if (!latestMessageId && thread.anchor?.messageId) {
+					latestMessageId = thread.anchor.messageId;
+				}
+
+				if (chunkEnd < body.length && curChunkIdx + 1 < MAX_OVERSIZED_TURN_CHUNKS) {
+					consumedThreadCount = mIdx;
+					nextChunkCursor = {
+						kind: "side",
+						threadKey: key,
+						msgIndex: mIdx,
+						charOffset: chunkEnd,
+						chunkIndex: curChunkIdx + 1,
+					};
+					hasMore = true;
+				} else {
+					consumedThreadCount = mIdx + 1;
+					nextChunkCursor = null;
+					hasMore =
+						mIdx + 1 < settledMessages.length ||
+						hasUnseenSideMessages(session, store, key) ||
+						allMessages.length > consumedChatCount;
+				}
+				stoppedSide = true;
+				break;
+			}
+
+			if (threadMsgLines.length > 0) {
+				const block = `${threadHeader}${threadMsgLines.join("\n")}`;
+				sideChars += blockSep + block.length;
+				sideLines.push(block);
+			}
+			if (consumedThreadCount > prevCount) {
+				nextSideChatCounts[key] = consumedThreadCount;
+			}
+			if (stoppedSide) {
+				break;
 			}
 		}
 	}
 
-	if (sideLines.length > 0) {
-		sections.push(
-			`New side-chat clarification Q&As (capture substantive domain terms/processes queried by the learner; skip bare everyday words):\n${sideLines.join("\n\n")}`,
-		);
+	const sections: string[] = [];
+	if (mainLines.length > 0) {
+		sections.push(`${MAIN_DELTA_SECTION_HEADER}${mainLines.join("\n\n")}`);
 	}
-
-	const combined = sections.length > 0
-		? `Session title: ${session.title}\n\n${sections.join("\n\n")}`.slice(0, MAX_DELTA_CHARS)
-		: "";
+	if (sideLines.length > 0) {
+		sections.push(`${SIDE_DELTA_SECTION_HEADER}${sideLines.join("\n\n")}`);
+	}
+	const combined = sections.length > 0 ? `${docHeader}${sections.join("\n\n")}` : "";
 
 	return {
 		text: combined,
-		nextChatMessageCount,
+		nextChatMessageCount: consumedChatCount,
 		nextSideChatCounts,
 		hasNewRawMessages,
+		hasMore,
+		nextChunkCursor,
 		latestMessageId,
 	};
 }
@@ -1035,31 +1247,105 @@ export class GlossaryExtractor {
 			}
 		}
 
-		// Stage 3: Delta extraction for new main turns and side-chats
-		if (this.disposed || this.signal.aborted) return;
-		try {
-			session = this.learning.getSession(chatId);
-		} catch {
-			if (mutatedEntries) this.onUpdated();
-			return;
-		}
-		if (!session) {
-			if (mutatedEntries) this.onUpdated();
-			return;
-		}
+		// Stage 3: Budgeted lossless delta extraction for new main turns and side-chats
+		let chunkCursor: DeltaChunkCursor | null = null;
+		let pinnedSession: ChatRecord | null = null;
+		let lastStatus: "ok" | "watermark_only" | "unconfigured" | "aborted" | "failed" = "ok";
+		let hasMore = false;
+		let batchCount = 0;
 
-		const deltaSession = session;
-		const delta = buildDeltaPayload(deltaSession, this.store);
-		if (!delta.hasNewRawMessages) {
-			if (mutatedEntries) this.onUpdated();
-			return;
-		}
+		while (
+			!this.disposed &&
+			!this.signal.aborted &&
+			(batchCount < MAX_DELTA_BATCHES_PER_RUN || chunkCursor !== null)
+		) {
+			let deltaSession: ChatRecord | null;
+			if (chunkCursor !== null && pinnedSession) {
+				deltaSession = pinnedSession;
+			} else {
+				try {
+					deltaSession = this.learning.getSession(chatId);
+				} catch {
+					break;
+				}
+				pinnedSession = deltaSession;
+			}
+			if (!deltaSession) break;
 
-		if (!delta.text.trim()) {
-			// Only non-prose messages appeared; advance watermarks without calling LLM
-			if (this.disposed || this.signal.aborted) return;
+			const delta = buildDeltaPayload(deltaSession, this.store, chunkCursor);
+			if (!delta.hasNewRawMessages) {
+				hasMore = false;
+				chunkCursor = null;
+				break;
+			}
+
+			if (!delta.text.trim()) {
+				// Only non-prose messages appeared in this batch; advance consumed watermarks without calling LLM
+				if (this.disposed || this.signal.aborted) {
+					lastStatus = "aborted";
+					break;
+				}
+				try {
+					await this.store.updateWatermarks({
+						chatId,
+						chatMessageCount: delta.nextChatMessageCount,
+						sideChatCounts: delta.nextSideChatCounts,
+					});
+				} catch (error) {
+					if (mutatedEntries && !this.disposed && !this.signal.aborted) {
+						this.onUpdated();
+					}
+					throw error;
+				}
+				lastStatus = "watermark_only";
+				chunkCursor = delta.nextChunkCursor;
+				hasMore = delta.hasMore;
+				batchCount++;
+				if (!hasMore) break;
+				continue;
+			}
+
+			const existingDeltaContext = buildExistingGlossaryContext(this.store, deltaSession, delta.text);
+			const deltaResult = await this.invokeBackgroundLlm(
+				"delta",
+				delta.text,
+				MAX_DELTA_ENTRIES,
+				existingDeltaContext,
+			);
+			if (this.disposed || this.signal.aborted) {
+				lastStatus = "aborted";
+				return;
+			}
+			if (deltaResult.status !== "ok") {
+				lastStatus = deltaResult.status;
+				if (deltaResult.status === "failed") {
+					this.recordChatFailure(chatId);
+				}
+				break;
+			}
+
+			const deltaInputs: GlossaryUpsertInput[] = deltaResult.items.map((item) => ({
+				term: item.term,
+				kind: item.kind,
+				aliases: item.aliases,
+				strictCase: item.strictCase,
+				quickSummary: item.quickSummary,
+				summaryOrigin: "llm",
+				processSteps: item.processSteps,
+				detail: item.detail,
+				courseTag: item.courseTag || deltaSession.title || undefined,
+				source: {
+					chatId,
+					messageId: delta.latestMessageId,
+					chatTitle: deltaSession.title,
+					courseTag: item.courseTag || deltaSession.title || undefined,
+					excerpt: item.excerpt,
+				},
+				preserveExistingSummary: true,
+			}));
+
 			try {
-				await this.store.updateWatermarks({
+				await this.store.upsertBatch(deltaInputs, {
 					chatId,
 					chatMessageCount: delta.nextChatMessageCount,
 					sideChatCounts: delta.nextSideChatCounts,
@@ -1070,64 +1356,28 @@ export class GlossaryExtractor {
 				}
 				throw error;
 			}
-			if (mutatedEntries) this.onUpdated();
-			return;
-		}
-
-		const existingDeltaContext = buildExistingGlossaryContext(this.store, deltaSession, delta.text);
-		const deltaResult = await this.invokeBackgroundLlm(
-			"delta",
-			delta.text,
-			MAX_DELTA_ENTRIES,
-			existingDeltaContext,
-		);
-		if (this.disposed || this.signal.aborted) return;
-		if (deltaResult.status !== "ok") {
-			if (deltaResult.status === "failed") {
-				this.recordChatFailure(chatId);
+			if (deltaInputs.length > 0) {
+				mutatedEntries = true;
 			}
-			if (mutatedEntries) this.onUpdated();
-			return;
+
+			this.retryState.delete(chatId);
+			lastStatus = "ok";
+			chunkCursor = delta.nextChunkCursor;
+			hasMore = delta.hasMore;
+			batchCount++;
+			if (!hasMore) break;
 		}
 
-		const deltaInputs: GlossaryUpsertInput[] = deltaResult.items.map((item) => ({
-			term: item.term,
-			kind: item.kind,
-			aliases: item.aliases,
-			strictCase: item.strictCase,
-			quickSummary: item.quickSummary,
-			summaryOrigin: "llm",
-			processSteps: item.processSteps,
-			detail: item.detail,
-			courseTag: item.courseTag || deltaSession.title || undefined,
-			source: {
-				chatId,
-				messageId: delta.latestMessageId,
-				chatTitle: deltaSession.title,
-				courseTag: item.courseTag || deltaSession.title || undefined,
-				excerpt: item.excerpt,
-			},
-			preserveExistingSummary: true,
-		}));
-
-		try {
-			await this.store.upsertBatch(deltaInputs, {
-				chatId,
-				chatMessageCount: delta.nextChatMessageCount,
-				sideChatCounts: delta.nextSideChatCounts,
-			});
-		} catch (error) {
-			if (mutatedEntries && !this.disposed && !this.signal.aborted) {
-				this.onUpdated();
-			}
-			throw error;
+		if (
+			!this.disposed &&
+			!this.signal.aborted &&
+			hasMore &&
+			chunkCursor === null &&
+			(lastStatus === "ok" || lastStatus === "watermark_only")
+		) {
+			this.queuedChats.add(chatId);
 		}
-		if (deltaInputs.length > 0) {
-			mutatedEntries = true;
-		}
-
-		this.retryState.delete(chatId);
-		if (mutatedEntries) {
+		if (mutatedEntries && !this.disposed && !this.signal.aborted) {
 			this.onUpdated();
 		}
 	}

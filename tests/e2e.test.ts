@@ -1696,3 +1696,240 @@ test("BLOCKER #1 E2E: emitUpdated guards re-entrant external swap (1 event, mono
 		disposeBackend();
 	});
 });
+
+test("v1.2.0 D8-backend + B5 E2E: throwing registerTools rolls back handlers, and live backend+frontend optimistic conflict recovery works end-to-end", async () => {
+	await withTempDir(async (dir) => {
+		// Part 1 (D8-backend): throwing registerTools rolls back all earlier handle() registrations
+		const activeHandlers = new Set<string>();
+		const failBackendCtx: PluginBackendContext = {
+			manifest: {
+				apiVersion: 1,
+				id: "concept-glossary",
+				name: "Hover Glossary",
+				version: "1.2.0",
+				minAppVersion: "0.8.0",
+			},
+			directory: dir,
+			dataDirectory: path.join(dir, "fail-data"),
+			signal: new AbortController().signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [] }),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					providers: [],
+					defaults: { model: { provider: "openai", id: "none" }, thinkingLevel: "off" },
+					slots: {},
+				}),
+				complete: async () => ({ role: "assistant", stopReason: "stop", content: [] }),
+			},
+			registerInstructions: () => () => undefined,
+			handle: (name) => {
+				activeHandlers.add(name);
+				return () => activeHandlers.delete(name);
+			},
+			registerTools: () => {
+				throw new Error("simulated registerTools crash");
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		};
+
+		await assert.rejects(() => activateBackend(failBackendCtx), /simulated registerTools crash/);
+		assert.equal(activeHandlers.size, 0, "backend activation failure must roll back all earlier RPC handlers");
+
+		// Part 2 (B5 E2E): real backend + real frontend edit conflict -> Reload latest -> Save succeeds without wiping background update
+		await withDom(async () => {
+			const dataDir = path.join(dir, "live-b5");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const notifListeners = new Set<(e: PluginNotification) => void>();
+			const backendCtrl = new AbortController();
+
+			const backendCtx: PluginBackendContext = {
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.2.0",
+					minAppVersion: "0.8.0",
+				},
+				directory: dir,
+				dataDirectory: dataDir,
+				signal: backendCtrl.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dir,
+					listSessions: () => [],
+					getSession: () => null,
+					graph: () => ({ nodes: [] }),
+				},
+				inference: {
+					catalog: async () => ({
+					models: [],
+					providers: [],
+					defaults: { model: { provider: "openai", id: "none" }, thinkingLevel: "off" },
+					slots: {},
+				}),
+					complete: async () => ({ role: "assistant", stopReason: "stop", content: [] }),
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name, handler) => {
+					rpcHandlers.set(name, handler);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic, data) => {
+						assertValidHostNotificationTopic(topic);
+						for (const l of notifListeners) {
+							l({ pluginId: "concept-glossary", topic, data });
+						}
+					},
+				},
+			};
+
+			const disposeBackend = await activateBackend(backendCtx, { debounceMs: 5 });
+
+			// Seed initial concept via real backend RPC
+			await rpcHandlers.get("glossary.upsert")!({
+				term: "Lysosome",
+				quickSummary: "Initial lysosome summary.",
+				aliases: ["Acid vesicle"],
+				courseTag: "Cell Biology",
+				detail: "Initial note.",
+			});
+
+			const frontendCtrl = new AbortController();
+			const decorators: PluginInlineDecorator[] = [];
+			let surfaceContainer: HTMLElement | null = null;
+
+			const frontendCtx: PluginFrontendContext = {
+				manifest: {
+					apiVersion: 1,
+					id: "concept-glossary",
+					name: "Hover Glossary",
+					version: "1.2.0",
+					minAppVersion: "0.8.0",
+				},
+				signal: frontendCtrl.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerInlineDecorator: (dec) => {
+					decorators.push(dec);
+					return () => {
+						const idx = decorators.indexOf(dec);
+						if (idx >= 0) decorators.splice(idx, 1);
+					};
+				},
+				refreshInlineDecorators: () => undefined,
+				registerSelectionAction: () => () => undefined,
+				ui: {
+					mountMarkdown: (c, p) => {
+						c.textContent = p.text;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					openSurface: (props: PluginSurfaceProps) => {
+						const mountCtrl = new AbortController();
+						const hostDiv = document.createElement("div");
+						document.body.appendChild(hostDiv);
+						surfaceContainer = hostDiv;
+						const cleanupFn = typeof props.content === "function" ? props.content(hostDiv, mountCtrl.signal) : undefined;
+						return {
+							update: () => undefined,
+							dispose: () => {
+								mountCtrl.abort();
+								if (typeof cleanupFn === "function") cleanupFn();
+								hostDiv.remove();
+								if (surfaceContainer === hostDiv) surfaceContainer = null;
+							},
+						};
+					},
+				},
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					const handler = rpcHandlers.get(op);
+					if (!handler) throw new Error(`Missing handler ${op}`);
+					return (await handler(input)) as T;
+				},
+				onNotification: (listener) => {
+					notifListeners.add(listener);
+					return () => notifListeners.delete(listener);
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/chat-1",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+					openSideChat: () => true,
+				},
+			};
+
+			const disposeFrontend = await activateFrontend(frontendCtx);
+			const span = document.createElement("span");
+			span.textContent = "Lysosome";
+			document.body.appendChild(span);
+
+			// Open Detail Surface & enter Edit mode
+			decorators[0]!.onActivate?.({
+				element: span,
+				key: "lysosome",
+				matchedText: "Lysosome",
+				scope: "teaching:settled",
+				inputType: "mouse",
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			(surfaceContainer!.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+
+			// Background extraction concurrently adds a new alias + detail via real backend RPC
+			await rpcHandlers.get("glossary.upsert")!({
+				term: "Lysosome",
+				quickSummary: "Background summary.",
+				summaryOrigin: "llm",
+				aliases: ["Hydrolase compartment"],
+				courseTag: "Biochemistry",
+				detail: "Contains acid hydrolases.",
+				preserveExistingSummary: true,
+			});
+
+			// User clicks Save with stale snapshot -> backend rejects with conflict, preserving background data!
+			(surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement).dispatchEvent(new Event("submit", { cancelable: true }));
+			await new Promise((r) => setTimeout(r, 20));
+
+			const afterReject = (await rpcHandlers.get("glossary.get")!({ slug: "lysosome" })) as { entry: GlossaryEntry };
+			assert.ok(afterReject.entry.aliases.includes("Hydrolase compartment"), "background alias must survive stale Save rejection");
+			assert.equal(afterReject.entry.detailsByCourse.length, 2, "background course detail must survive stale Save rejection");
+
+			// User clicks Reload latest -> edit form refreshes with background alias -> Save now succeeds!
+			const reloadBtn = surfaceContainer!.querySelector('[data-action="reload-latest"]') as HTMLButtonElement | null;
+			assert.ok(reloadBtn, "E2E conflict must display Reload latest button");
+			reloadBtn!.click();
+			await new Promise((r) => setTimeout(r, 20));
+
+			const summaryInput = surfaceContainer!.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement;
+			summaryInput.value = "User refined lysosome summary.";
+			(surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement).dispatchEvent(new Event("submit", { cancelable: true }));
+			await new Promise((r) => setTimeout(r, 20));
+
+			const afterReloadSave = (await rpcHandlers.get("glossary.get")!({ slug: "lysosome" })) as { entry: GlossaryEntry };
+			assert.equal(afterReloadSave.entry.quickSummary, "User refined lysosome summary.");
+			assert.ok(afterReloadSave.entry.aliases.includes("Hydrolase compartment"), "reloaded edit must preserve background alias");
+			assert.equal(afterReloadSave.entry.detailsByCourse.length, 2);
+
+			disposeFrontend();
+			disposeBackend();
+		});
+	});
+});

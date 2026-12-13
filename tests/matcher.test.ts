@@ -764,3 +764,81 @@ test("P1-G3a: bidirectional en-dash (U+2013) <-> hyphen matching with 1:1 UTF-16
 	// Negatives: leading hyphen/en-dash/plus symbols never collapse to bare words, spaced en-dash never bridges tokens
 	assert.deepEqual(matchedSlices("- end, \u2013 end, + side, a cell \u2013 which stays separate", entries), []);
 });
+
+test("v1.2.0 D10 (W1 + W5): Unicode self-match (Cl\u207b, \u03b2\u2011blocker, risk\u2011factor), bare minus guard, and dense O(K log K) matcher benchmark", () => {
+	// W1: bare 1-char superscript/minus signs MUST NOT classify as strict code
+	assert.equal(isStrictCodeTerm("\u207b"), false, "bare superscript minus must not be strict code");
+	assert.equal(isStrictCodeTerm("\u2212"), false, "bare Unicode minus must not be strict code");
+	assert.equal(isStrictCodeTerm("-"), false, "bare ASCII hyphen must not be strict code");
+
+	// Trailing charge-minus ions classify as strict code
+	for (const ion of ["Cl\u207b", "Br\u207b", "F\u207b", "I\u207b", "e\u207b", "Cl-", "Cl\u2212"]) {
+		assert.equal(isStrictCodeTerm(ion), true, `expected strict code for anion/charge: ${ion}`);
+	}
+	// Non-breaking hyphen compounds ending in >=3 lowercase letters stay folded
+	assert.equal(isStrictCodeTerm("\u03b2\u2011blocker"), false);
+	assert.equal(isStrictCodeTerm("risk\u2011factor"), false);
+
+	const entries: MatchableEntry[] = [
+		{ slug: "cl-ion", term: "Cl\u207b" },
+		{ slug: "br-ion", term: "Br\u207b" },
+		{ slug: "electron", term: "e\u207b" },
+		{ slug: "beta-blocker", term: "\u03b2\u2011blocker" },
+		{ slug: "risk-factor", term: "risk\u2011factor" },
+		{ slug: "er", term: "ER" },
+		{ slug: "golgi", term: "Golgi" },
+	];
+
+	// Self-match and bidirectional ASCII <-> Unicode match with exact 1:1 UTF-16 offsets
+	const text =
+		"Cl\u207b and Cl- influx with Br\u207b, e\u207b, \u03b2\u2011blocker, \u03b2-blocker, risk\u2011factor, risk-factor, and ER\u2013Golgi (ignore Cl-dependent and cl-).";
+	assert.deepEqual(matchedSlices(text, entries), [
+		{ key: "cl-ion", text: "Cl\u207b" },
+		{ key: "cl-ion", text: "Cl-" },
+		{ key: "br-ion", text: "Br\u207b" },
+		{ key: "electron", text: "e\u207b" },
+		{ key: "beta-blocker", text: "\u03b2\u2011blocker" },
+		{ key: "beta-blocker", text: "\u03b2-blocker" },
+		{ key: "risk-factor", text: "risk\u2011factor" },
+		{ key: "risk-factor", text: "risk-factor" },
+		{ key: "er", text: "ER" },
+		{ key: "golgi", text: "Golgi" },
+	]);
+
+	// W5: Adversarial quadratic workload: 8,000 short matches preceding 8,000 longer matches
+	// In O(k^2) splice insertion, inserting 8k long spans at the end followed by 8k short spans at index 0..7999
+	// shifts ~64M array elements (~150-500ms+). With O(k log k) segment tree, it stays fast and exact!
+	const denseEntries: MatchableEntry[] = [
+		{ slug: "short-aa", term: "ATP" },
+		{ slug: "long-bb", term: "Mitokondrium" },
+		{ slug: "combo-ab", term: "Mitokondrium ATP" },
+	];
+	const denseMatcher = createGlossaryMatcher(denseEntries);
+	const denseText = `${"ATP ".repeat(8000)}${"Mitokondrium ".repeat(8000)}`;
+
+	// Warmup once
+	const denseWarm = denseMatcher.matchText(denseText);
+	assert.equal(denseWarm.length, 16_000, "must accept all 16,000 non-overlapping dense matches");
+	for (let i = 1; i < denseWarm.length; i++) {
+		assert.ok(denseWarm[i - 1]!.end <= denseWarm[i]!.start, "dense matches must remain strictly sorted and non-overlapping");
+	}
+	assert.equal(denseWarm[0]!.key, "short-aa");
+	assert.equal(denseWarm[7999]!.key, "short-aa");
+	assert.equal(denseWarm[8000]!.key, "long-bb");
+	assert.equal(denseWarm[15999]!.key, "long-bb");
+
+	const runs = 3;
+	const t0 = performance.now();
+	for (let r = 0; r < runs; r++) {
+		denseMatcher.matchText(denseText);
+	}
+	const denseAvgMs = (performance.now() - t0) / runs;
+	console.log(`[bench] dense 16k-span adversarial matcher avg: ${denseAvgMs.toFixed(2)} ms/run (${denseText.length} chars)`);
+	assert.ok(denseAvgMs < 80, `Expected dense 16k-span matcher < 80ms/run (O(k log k)), got ${denseAvgMs.toFixed(2)}ms/run`);
+
+	// Also verify overlap resolution parity on > 64 overlapping candidates (combo beats short+long)
+	const overlapDense = "Mitokondrium ATP ".repeat(100);
+	const overlapHits = denseMatcher.matchText(overlapDense);
+	assert.equal(overlapHits.length, 100);
+	assert.ok(overlapHits.every((h) => h.key === "combo-ab" && overlapDense.slice(h.start, h.end) === "Mitokondrium ATP"));
+});

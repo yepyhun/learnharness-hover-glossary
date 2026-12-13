@@ -56,6 +56,7 @@ export class GlossaryTooltipController {
 	private activeSlug: string | null = null;
 	private activeTrigger: PluginInlineDecoratorEvent | null = null;
 	private pointerInsideTooltip = false;
+	private docListenersAttached = false;
 	private lastClosedAt = -Infinity;
 	private disposed = false;
 
@@ -81,11 +82,20 @@ export class GlossaryTooltipController {
 		this.deps = deps;
 		this.now = deps.now ?? (() => Date.now());
 		this.isFinePointer = deps.isFinePointer ?? defaultIsFinePointer;
+	}
 
-		if (typeof document !== "undefined") {
-			document.addEventListener("pointerdown", this.handleDocPointerDown, true);
-			document.addEventListener("keydown", this.handleDocKeyDown, true);
-		}
+	private attachDocListeners(): void {
+		if (this.docListenersAttached || typeof document === "undefined") return;
+		document.addEventListener("pointerdown", this.handleDocPointerDown, true);
+		document.addEventListener("keydown", this.handleDocKeyDown, true);
+		this.docListenersAttached = true;
+	}
+
+	private detachDocListeners(): void {
+		if (!this.docListenersAttached || typeof document === "undefined") return;
+		document.removeEventListener("pointerdown", this.handleDocPointerDown, true);
+		document.removeEventListener("keydown", this.handleDocKeyDown, true);
+		this.docListenersAttached = false;
 	}
 
 	get isOpen(): boolean {
@@ -154,6 +164,7 @@ export class GlossaryTooltipController {
 			this.portalEl.remove();
 			this.portalEl = null;
 		}
+		this.detachDocListeners();
 		this.activeSlug = null;
 		this.activeTrigger = null;
 	}
@@ -162,10 +173,7 @@ export class GlossaryTooltipController {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.closeImmediate();
-		if (typeof document !== "undefined") {
-			document.removeEventListener("pointerdown", this.handleDocPointerDown, true);
-			document.removeEventListener("keydown", this.handleDocKeyDown, true);
-		}
+		this.detachDocListeners();
 	}
 
 	private clearTimer(which: "open" | "close" | "exit" | "lookup"): void {
@@ -204,6 +212,7 @@ export class GlossaryTooltipController {
 				this.portalEl.remove();
 				this.portalEl = null;
 			}
+			this.detachDocListeners();
 			this.activeSlug = null;
 			this.activeTrigger = null;
 		}, TOOLTIP_EXIT_MS);
@@ -248,6 +257,7 @@ export class GlossaryTooltipController {
 			document.body.appendChild(el);
 			this.portalEl = el;
 		}
+		this.attachDocListeners();
 
 		const el = this.portalEl;
 		el.setAttribute("data-slug", entry.slug);

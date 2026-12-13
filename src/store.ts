@@ -33,9 +33,13 @@ import {
 	MAX_TERM_LEN,
 	clampMarkdown,
 	clampText,
+	disambiguateSlug,
+	entryEditFingerprint,
 	foldText,
 	hasPolarityEdgeSign,
 	isForbiddenKey,
+	normalizeSubSuper,
+	normalizeTypography,
 	slugifyTerm,
 	toIndexItem,
 	type GlossaryCourseDetail,
@@ -67,6 +71,42 @@ function safeSlug(term: string): string | null {
 	} catch {
 		return null;
 	}
+}
+
+function normalizeStrictIdentity(term: string): string {
+	return normalizeTypography(normalizeSubSuper(term.replace(/\s+/g, " ").trim()));
+}
+
+function canonicalIdentityKey(term: string, strictCase?: boolean): string {
+	const trimmed = term.replace(/\s+/g, " ").trim();
+	if (strictCase === true || isStrictCodeTerm(trimmed)) {
+		return normalizeStrictIdentity(trimmed);
+	}
+	if (hasPolarityEdgeSign(trimmed)) {
+		return foldText(trimmed);
+	}
+	return foldText(trimmed).replace(/[\s-]+/g, " ").trim();
+}
+
+function areCanonicalTermsCompatible(
+	existing: Pick<GlossaryEntry, "term" | "strictCase">,
+	incomingTerm: string,
+	incomingStrictCase?: boolean,
+): boolean {
+	const existingTrimmed = existing.term.replace(/\s+/g, " ").trim();
+	const incomingTrimmed = incomingTerm.replace(/\s+/g, " ").trim();
+	if (
+		existing.strictCase === true ||
+		isStrictCodeTerm(existingTrimmed) ||
+		incomingStrictCase === true ||
+		isStrictCodeTerm(incomingTrimmed)
+	) {
+		return normalizeStrictIdentity(existingTrimmed) === normalizeStrictIdentity(incomingTrimmed);
+	}
+	if (hasPolarityEdgeSign(existingTrimmed) || hasPolarityEdgeSign(incomingTrimmed)) {
+		return foldText(existingTrimmed) === foldText(incomingTrimmed);
+	}
+	return canonicalIdentityKey(existingTrimmed, false) === canonicalIdentityKey(incomingTrimmed, false);
 }
 
 function isSafeCrossSurface(surface: string): boolean {
@@ -120,7 +160,7 @@ function sleepSync(delayMs: number): void {
 	}
 }
 
-export function renameWithRetrySync(src: string, dest: string): void {
+export function renameWithRetrySync(src: string, dest: string, beforeRetry?: () => void): void {
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= RENAME_MAX_ATTEMPTS; attempt++) {
 		try {
@@ -133,6 +173,7 @@ export function renameWithRetrySync(src: string, dest: string): void {
 				throw error;
 			}
 			sleepSync(attempt * 25);
+			beforeRetry?.();
 		}
 	}
 	throw lastError;
@@ -512,6 +553,7 @@ export class GlossaryStore {
 	private _revision = 0;
 	private _loadError?: string;
 	private lastDiskStat: DiskFingerprint | null = null;
+	private primaryKnownCorrupt = false;
 	private writeChain: Promise<void> = Promise.resolve();
 	private readonly lookupCooldownUntil = new Map<string, number>();
 	private readonly now: () => number;
@@ -553,6 +595,7 @@ export class GlossaryStore {
 
 		if (!fileStat) {
 			this.data = createEmptyData();
+			this.primaryKnownCorrupt = false;
 			this.lastDiskStat = MISSING_FINGERPRINT;
 			return;
 		}
@@ -560,35 +603,55 @@ export class GlossaryStore {
 		try {
 			const raw = fs.readFileSync(this.filePath, "utf8");
 			this.data = parseStoreJson(raw);
+			this.primaryKnownCorrupt = false;
 			this.lastDiskStat = fingerprintFromStat(fileStat);
 			return;
 		} catch (primaryError) {
 			const ts = new Date(this.now()).toISOString().replace(/[:.]/g, "-");
 			const quarantinePath = path.join(this.dataDirectory, `glossary.corrupt.${ts}.json`);
+			let quarantined = false;
 			try {
 				renameWithRetrySync(this.filePath, quarantinePath);
+				quarantined = true;
 			} catch {
-				// Best effort quarantine
+				// Best effort quarantine; primaryKnownCorrupt guards .bak below
 			}
 
-			// Attempt .bak recovery
+			// Attempt .bak recovery (separated from primary rewrite so rewrite failure never wipes RAM or .bak)
+			let recovered: GlossaryStoreData | null = null;
 			const bakStat = assertNotSymlinkSync(this.backupPath, false);
 			if (bakStat) {
 				try {
 					const bakRaw = fs.readFileSync(this.backupPath, "utf8");
-					this.data = parseStoreJson(bakRaw);
-					this._loadError = `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and recovered from backup.`;
-					this.lastDiskStat = readDiskFingerprintSync(this.filePath);
-					this.persistSync();
-					return;
+					recovered = parseStoreJson(bakRaw);
 				} catch {
-					// Backup also unusable
+					recovered = null;
 				}
 			}
 
+			if (recovered) {
+				this.data = recovered;
+				this.primaryKnownCorrupt = !quarantined;
+				this.lastDiskStat = readDiskFingerprintSync(this.filePath);
+				try {
+					this.persistSync({ skipBackup: true });
+					this._loadError = quarantined
+						? `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and recovered from backup.`
+						: `Glossary data file was corrupted (${(primaryError as Error).message}); replaced in place and recovered from backup.`;
+				} catch (persistErr) {
+					this.primaryKnownCorrupt = !quarantined;
+					this.lastDiskStat = readDiskFingerprintSync(this.filePath);
+					this._loadError = `Glossary data file was corrupted (${(primaryError as Error).message}); recovered from backup in memory (pending primary replacement: ${(persistErr as Error).message}).`;
+				}
+				return;
+			}
+
 			this.data = createEmptyData();
-			this._loadError = `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and started fresh.`;
-			this.lastDiskStat = MISSING_FINGERPRINT;
+			this.primaryKnownCorrupt = !quarantined;
+			this.lastDiskStat = readDiskFingerprintSync(this.filePath);
+			this._loadError = quarantined
+				? `Glossary data file was corrupted (${(primaryError as Error).message}); quarantined to ${path.basename(quarantinePath)} and started fresh.`
+				: `Glossary data file was corrupted (${(primaryError as Error).message}); quarantine failed and started fresh.`;
 		}
 	}
 
@@ -635,6 +698,7 @@ export class GlossaryStore {
 		}
 
 		this.data = parsed;
+		this.primaryKnownCorrupt = false;
 		this.lastDiskStat = current;
 		this._loadError = undefined;
 		this.lookupCooldownUntil.clear();
@@ -737,12 +801,13 @@ export class GlossaryStore {
 	}
 
 	/** Atomic persistence: symlink guard -> fingerprint check -> .bak -> 0o600 tmp -> pre-rename check -> 3x retry rename. */
-	private persistSync(): void {
+	private persistSync(opts?: { skipBackup?: boolean }): void {
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
 		const existingStat = this.assertDiskUnchangedSync();
 		assertNotSymlinkSync(this.backupPath, false);
 
-		if (existingStat) {
+		const skipBackup = opts?.skipBackup === true || this.primaryKnownCorrupt;
+		if (existingStat && !skipBackup) {
 			fs.copyFileSync(this.filePath, this.backupPath);
 		}
 
@@ -751,7 +816,10 @@ export class GlossaryStore {
 		try {
 			fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
 			this.assertDiskUnchangedSync();
-			renameWithRetrySync(tmpPath, this.filePath);
+			renameWithRetrySync(tmpPath, this.filePath, () => {
+				this.assertDiskUnchangedSync();
+			});
+			this.primaryKnownCorrupt = false;
 			this.lastDiskStat = readDiskFingerprintSync(this.filePath);
 		} catch (error) {
 			try {
@@ -771,13 +839,11 @@ export class GlossaryStore {
 	): { entry: GlossaryEntry; crossMatched: boolean } | null {
 		const entries = Object.values(this.data.entries);
 
-		// Tier 1: legacy canonical slug match (0 FP, all lengths — catches pre-v1.1.0 typographical hash slugs)
-		const incomingHasPolarityEdge = hasPolarityEdgeSign(rawTermTrimmed);
-		const incomingFolded = foldText(rawTermTrimmed);
+		// Tier 1: legacy / renamed / disambiguated canonical slug match with strict identity compatibility
 		const legacyMatches = entries.filter(
 			(entry) =>
 				safeSlug(entry.term) === incomingSlug &&
-				(!(incomingHasPolarityEdge || hasPolarityEdgeSign(entry.term)) || foldText(entry.term) === incomingFolded),
+				areCanonicalTermsCompatible(entry, rawTermTrimmed, incomingStrictCase),
 		);
 		if (legacyMatches.length === 1) {
 			return { entry: legacyMatches[0]!, crossMatched: true };
@@ -786,7 +852,7 @@ export class GlossaryStore {
 			return null;
 		}
 
-		// Tier 2: safe bidirectional canonical<->alias match with 3-surface, strictCase, and sub-phase guards
+		// Tier 2: safe bidirectional canonical<->alias match with 3-surface, strictCase, sub-phase, and conflict guards
 		if (incomingStrictCase === true || !isSafeCrossSurface(rawTermTrimmed)) {
 			return null;
 		}
@@ -799,35 +865,34 @@ export class GlossaryStore {
 				!isSubPhaseOrComponent(entry.term, rawTermTrimmed) &&
 				entry.aliases.some((alias) => isSafeCrossSurface(alias) && safeSlug(alias) === incomingSlug),
 		);
-		if (matches2a.length === 1) {
-			return { entry: matches2a[0]!, crossMatched: true };
-		}
-		if (matches2a.length > 1) {
-			return null;
-		}
 
-		// Direction 2b (only when 2a is empty): incoming safe aliases match existing canonical slug
+		// Direction 2b: incoming safe aliases match existing canonical slug (always checked to guard 2a vs 2b conflicts)
 		const safeIncomingAliasSlugs = new Set<string>();
 		for (const alias of incomingAliases) {
 			if (typeof alias !== "string" || !isSafeCrossSurface(alias)) continue;
 			const aliasSlug = safeSlug(alias);
 			if (aliasSlug) safeIncomingAliasSlugs.add(aliasSlug);
 		}
-		if (safeIncomingAliasSlugs.size === 0) {
-			return null;
-		}
 
-		const matches2b = entries.filter((entry) => {
-			if (entry.strictCase === true || !isSafeCrossSurface(entry.term)) return false;
-			const entrySlug = safeSlug(entry.term);
-			return (
-				entrySlug !== null &&
-				safeIncomingAliasSlugs.has(entrySlug) &&
-				!isSubPhaseOrComponent(entry.term, rawTermTrimmed)
-			);
-		});
-		if (matches2b.length === 1) {
-			return { entry: matches2b[0]!, crossMatched: true };
+		const matches2b =
+			safeIncomingAliasSlugs.size > 0
+				? entries.filter((entry) => {
+						if (entry.strictCase === true || !isSafeCrossSurface(entry.term)) return false;
+						const entrySlug = safeSlug(entry.term);
+						return (
+							entrySlug !== null &&
+							safeIncomingAliasSlugs.has(entrySlug) &&
+							!isSubPhaseOrComponent(entry.term, rawTermTrimmed)
+						);
+					})
+				: [];
+
+		const candidateMap = new Map<string, GlossaryEntry>();
+		for (const entry of matches2a) candidateMap.set(entry.slug, entry);
+		for (const entry of matches2b) candidateMap.set(entry.slug, entry);
+		if (candidateMap.size === 1) {
+			const [only] = candidateMap.values();
+			return { entry: only!, crossMatched: true };
 		}
 		return null;
 	}
@@ -869,15 +934,84 @@ export class GlossaryStore {
 		}
 		assertSafeKey(slug, "slug");
 
+		if (input.expectedUpdatedAt !== undefined) {
+			if (typeof input.expectedUpdatedAt !== "string" || !input.expectedUpdatedAt.trim()) {
+				throw new Error("Invalid expectedUpdatedAt: must be a non-empty string");
+			}
+		}
+		if (input.expectedFingerprint !== undefined) {
+			if (typeof input.expectedFingerprint !== "string" || !input.expectedFingerprint.trim()) {
+				throw new Error("Invalid expectedFingerprint: must be a non-empty string");
+			}
+		}
+
 		const incomingAliases = input.aliases ?? [];
-		let existing = this.data.entries[slug];
+		let existing: GlossaryEntry | undefined;
 		let crossMatched = false;
-		if (!existing && input.slug === undefined && !input.replaceCollections) {
-			const resolved = this.resolveExistingEntry(slug, rawTermTrimmed, incomingAliases, input.strictCase);
-			if (resolved) {
-				existing = resolved.entry;
-				slug = resolved.entry.slug;
-				crossMatched = resolved.crossMatched;
+		if (input.slug !== undefined) {
+			existing = this.data.entries[slug];
+		} else {
+			const baseSlug = slug;
+			const direct = this.data.entries[baseSlug];
+			if (direct) {
+				if (areCanonicalTermsCompatible(direct, rawTermTrimmed, input.strictCase)) {
+					existing = direct;
+				} else {
+					const identityKey = canonicalIdentityKey(rawTermTrimmed, input.strictCase);
+					const disambigSlug = disambiguateSlug(baseSlug, identityKey);
+					const disambigEntry = this.data.entries[disambigSlug];
+					if (disambigEntry && areCanonicalTermsCompatible(disambigEntry, rawTermTrimmed, input.strictCase)) {
+						existing = disambigEntry;
+						slug = disambigSlug;
+					} else {
+						const resolved = !input.replaceCollections
+							? this.resolveExistingEntry(baseSlug, rawTermTrimmed, incomingAliases, input.strictCase)
+							: null;
+						if (resolved) {
+							existing = resolved.entry;
+							slug = resolved.entry.slug;
+							crossMatched = resolved.crossMatched;
+						} else {
+							for (let attempt = 1; ; attempt++) {
+								const suffix = attempt === 1 ? "" : `-${attempt}`;
+								const candidateSlug = disambiguateSlug(baseSlug, identityKey, suffix);
+								const occupant = this.data.entries[candidateSlug];
+								if (!occupant) {
+									slug = candidateSlug;
+									existing = undefined;
+									break;
+								}
+								if (areCanonicalTermsCompatible(occupant, rawTermTrimmed, input.strictCase)) {
+									slug = candidateSlug;
+									existing = occupant;
+									break;
+								}
+							}
+						}
+					}
+				}
+			} else if (!input.replaceCollections) {
+				const resolved = this.resolveExistingEntry(baseSlug, rawTermTrimmed, incomingAliases, input.strictCase);
+				if (resolved) {
+					existing = resolved.entry;
+					slug = resolved.entry.slug;
+					crossMatched = resolved.crossMatched;
+				}
+			}
+		}
+
+		if (input.expectedUpdatedAt !== undefined || input.expectedFingerprint !== undefined) {
+			if (!existing) {
+				throw new Error("Glossary entry was deleted while editing");
+			}
+			if (input.expectedUpdatedAt !== undefined && existing.updatedAt !== input.expectedUpdatedAt) {
+				throw new Error("Glossary entry was modified concurrently; reload the latest version before saving");
+			}
+			if (
+				input.expectedFingerprint !== undefined &&
+				entryEditFingerprint(existing) !== input.expectedFingerprint
+			) {
+				throw new Error("Glossary entry was modified concurrently; reload the latest version before saving");
 			}
 		}
 		const created = !existing;
@@ -948,9 +1082,15 @@ export class GlossaryStore {
 			const key = tag.toLowerCase();
 			const incomingMd = clampMarkdown(input.detail, MAX_DETAIL_MARKDOWN_LEN);
 			const prevDetail = detailsMap.get(key);
-			if (prevDetail && !input.replaceCollections && !prevDetail.markdown.includes(incomingMd)) {
-				const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
-				detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
+			if (prevDetail && !input.replaceCollections) {
+				if (prevDetail.markdown.includes(incomingMd)) {
+					// Lossless no-op: keep prevDetail untouched
+				} else if (incomingMd.includes(prevDetail.markdown)) {
+					detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: incomingMd, updatedAt: nowIso });
+				} else {
+					const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
+					detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
+				}
 			} else {
 				detailsMap.set(key, { courseTag: tag, markdown: incomingMd, updatedAt: nowIso });
 			}

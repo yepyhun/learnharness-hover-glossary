@@ -15,6 +15,7 @@ import type {
 import { GLOSSARY_ICON_SVG, activate as activateFrontend } from "../src/main.ts";
 import { OVERVIEW_PAGE_SIZE, filterAndSortOverviewEntries } from "../src/overview-view.ts";
 import {
+	GlossaryTooltipController,
 	TOOLTIP_COLD_DELAY_MS,
 	TOOLTIP_HOVER_BRIDGE_MS,
 	TOOLTIP_LOOKUP_DWELL_MS,
@@ -1311,4 +1312,359 @@ test("P1-G1: styles.css drives host --lh-decorator-underline-* tokens with 0 har
 	assert.equal(reducedSection.includes(".cg-btn"), true, "must preserve .cg-btn reduced-motion rules");
 	assert.equal(cssText.includes(".cg-btn:hover"), true, "must preserve .cg-btn:hover inside fine-pointer query");
 	assert.equal(/transition\s*:\s*all\b/i.test(cssText), false, "must never use transition: all");
+});
+
+test("v1.2.0 D7-UI (B5): detail-surface edit conflict shows Reload latest, handles updated & concurrently deleted entries, and guards post-await aborts", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		let serverEntry: GlossaryEntry | null = structuredClone(SAMPLE_COPI);
+		const upsertPayloads: Array<Record<string, unknown>> = [];
+		const origCall = host.ctx.call;
+
+		host.ctx.call = (async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.get") {
+				return { entry: serverEntry ? structuredClone(serverEntry) : null } as T;
+			}
+			if (op === "glossary.upsert") {
+				const payload = input as Record<string, unknown>;
+				upsertPayloads.push(payload);
+				if (!serverEntry) {
+					throw new Error("Glossary entry was deleted while editing");
+				}
+				if (payload.expectedUpdatedAt !== serverEntry.updatedAt) {
+					throw new Error("Glossary entry was modified concurrently; reload the latest version before saving");
+				}
+				serverEntry = {
+					...serverEntry,
+					term: String(payload.term),
+					quickSummary: String(payload.quickSummary),
+					updatedAt: "2026-07-01T13:00:00.000Z",
+				};
+				return { entry: structuredClone(serverEntry), created: false, revision: 5 } as T;
+			}
+			return origCall<T>(op, input);
+		}) as PluginFrontendContext["call"];
+
+		const dispose = await activateFrontend(host.ctx);
+		const dec = host.decorators[0]!;
+		const span = document.createElement("span");
+		span.textContent = "COPI";
+		document.body.appendChild(span);
+
+		// Open Detail Surface and click Edit
+		dec.onActivate?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		(host.surfaceContainer!.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+
+		// Case A: Concurrent background update happens while user is editing
+		serverEntry = {
+			...serverEntry!,
+			aliases: ["Coatomer I"],
+			quickSummary: "Background updated COPI summary.",
+			updatedAt: "2026-07-01T12:00:00.000Z",
+		};
+
+		const form = host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement;
+		assert.ok(form);
+		form.dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Must submit optimistic concurrency guards
+		assert.equal(upsertPayloads.length, 1);
+		assert.equal(upsertPayloads[0]!.expectedUpdatedAt, SAMPLE_COPI.updatedAt, "edit save must send expectedUpdatedAt");
+		assert.equal(typeof upsertPayloads[0]!.expectedFingerprint, "string", "edit save must send expectedFingerprint");
+		assert.ok((upsertPayloads[0]!.expectedFingerprint as string).length > 0);
+
+		// Conflict UI shows error + Reload latest button
+		const errText = host.surfaceContainer!.querySelector(".cg-form-error")?.textContent ?? "";
+		assert.match(errText, /modified concurrently/i);
+		const reloadBtn = host.surfaceContainer!.querySelector('[data-action="reload-latest"]') as HTMLButtonElement | null;
+		assert.ok(reloadBtn, "conflict must render Reload latest button");
+
+		// Clicking Reload latest refreshes edit form with updated serverEntry
+		reloadBtn!.click();
+		await new Promise((r) => setTimeout(r, 20));
+		const refreshedSummary = (host.surfaceContainer!.querySelector('textarea[name="quickSummary"]') as HTMLTextAreaElement)?.value;
+		assert.equal(refreshedSummary, "Background updated COPI summary.");
+		const refreshedAliases = (host.surfaceContainer!.querySelector('input[name="aliases"]') as HTMLInputElement)?.value;
+		assert.equal(refreshedAliases, "Coatomer I");
+
+		// Case B: Entry is concurrently deleted before next Save -> Reload latest MUST exit edit mode (not render blank Add form!)
+		serverEntry = null;
+		const form2 = host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement;
+		form2.dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 20));
+		const reloadBtn2 = host.surfaceContainer!.querySelector('[data-action="reload-latest"]') as HTMLButtonElement | null;
+		assert.ok(reloadBtn2, "deleted-while-editing conflict must also render Reload latest button");
+
+		reloadBtn2!.click();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(host.surfaceContainer!.querySelector("form.cg-form"), null, "Reload latest on deleted entry must exit edit mode");
+		assert.ok(
+			host.surfaceContainer!.textContent?.includes("This glossary entry was deleted."),
+			`expected deleted notice, got: ${host.surfaceContainer!.textContent}`,
+		);
+
+		// Case C: Abort during pending glossary.upsert / glossary.get does not throw or mutate detached DOM
+		serverEntry = structuredClone(SAMPLE_COPI);
+		const pendingUpserts: Array<(v: unknown) => void> = [];
+		const prevCall = host.ctx.call;
+		host.ctx.call = (async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.upsert") {
+				return await new Promise<T>((resolve) => {
+					pendingUpserts.push(resolve as (v: unknown) => void);
+				});
+			}
+			return prevCall<T>(op, input);
+		}) as PluginFrontendContext["call"];
+
+		dec.onActivate?.({
+			element: span,
+			key: "copi",
+			matchedText: "COPI",
+			scope: "teaching:settled",
+			inputType: "mouse",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		(host.surfaceContainer!.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+		(host.surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement).dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(pendingUpserts.length, 1);
+		host.controller.abort();
+		pendingUpserts[0]!({ entry: structuredClone(SAMPLE_COPI), created: false, revision: 6 });
+		await new Promise((r) => setTimeout(r, 10));
+
+		dispose();
+	});
+});
+
+test("v1.2.0 D8-frontend (B6): activation rollback, pre-aborted & mid-await abort cleanup, lazy tooltip doc listeners, and abort listener detach", async () => {
+	await withDom(async () => {
+		let docPtrDelta = 0;
+		let docKeyDelta = 0;
+		const origDocAdd = document.addEventListener.bind(document);
+		const origDocRemove = document.removeEventListener.bind(document);
+		document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+			if (type === "pointerdown") docPtrDelta++;
+			if (type === "keydown") docKeyDelta++;
+			return origDocAdd(type, listener, opts);
+		}) as typeof document.addEventListener;
+		document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+			if (type === "pointerdown") docPtrDelta--;
+			if (type === "keydown") docKeyDelta--;
+			return origDocRemove(type, listener, opts);
+		}) as typeof document.removeEventListener;
+
+		// 1. Lazy tooltip document listeners: 0 on construct, 0 on early <180ms leave, 0 on muted hover; attach on show(), detach on close/dispose
+		const tip = new GlossaryTooltipController({
+			getEntry: (slug) =>
+				slug === "copi"
+					? {
+							slug: "copi",
+							term: "COPI",
+							kind: "concept",
+							aliases: [],
+							quickSummary: "Retrograde coat.",
+							courseTags: [],
+							muted: false,
+							lookupCount: 0,
+							updatedAt: "2026-07-01T00:00:00.000Z",
+						}
+					: {
+							slug: "muted-one",
+							term: "Muted",
+							kind: "concept",
+							aliases: [],
+							quickSummary: "Muted.",
+							courseTags: [],
+							muted: true,
+							lookupCount: 0,
+							updatedAt: "2026-07-01T00:00:00.000Z",
+						},
+			onMute: () => undefined,
+			onSustainedHover: () => undefined,
+			isFinePointer: () => true,
+		});
+		assert.equal(docPtrDelta, 0, "constructing GlossaryTooltipController must attach 0 document pointerdown listeners");
+		assert.equal(docKeyDelta, 0, "constructing GlossaryTooltipController must attach 0 document keydown listeners");
+
+		const trigger = document.createElement("span");
+		document.body.appendChild(trigger);
+		// Hover muted entry -> 0 listeners
+		tip.handleEnter({ element: trigger, key: "muted-one", matchedText: "Muted", scope: "teaching:settled", inputType: "mouse" });
+		assert.equal(docPtrDelta, 0);
+		assert.equal(docKeyDelta, 0);
+
+		// Hover active entry and leave before 180ms -> 0 listeners
+		tip.handleEnter({ element: trigger, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "mouse" });
+		tip.handleLeave();
+		assert.equal(docPtrDelta, 0);
+		assert.equal(docKeyDelta, 0);
+
+		// Keyboard focus opens immediately -> attaches 1 pointerdown + 1 keydown; closeImmediate detaches both!
+		tip.handleEnter({ element: trigger, key: "copi", matchedText: "COPI", scope: "teaching:settled", inputType: "keyboard" });
+		assert.equal(tip.isOpen, true);
+		assert.equal(docPtrDelta, 1);
+		assert.equal(docKeyDelta, 1);
+		tip.closeImmediate();
+		assert.equal(docPtrDelta, 0, "closeImmediate must detach pointerdown listener");
+		assert.equal(docKeyDelta, 0, "closeImmediate must detach keydown listener");
+		tip.dispose();
+
+		// 2. Throwing registration during activateFrontend rolls back all earlier unregisters & leaves 0 listeners
+		const hostThrow = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		hostThrow.ctx.placeAction = () => {
+			throw new Error("simulated placeAction failure");
+		};
+		await assert.rejects(() => activateFrontend(hostThrow.ctx), /simulated placeAction failure/);
+		assert.equal(hostThrow.decorators.length, 0, "failed activation must roll back inline decorator");
+		assert.equal(hostThrow.selectionActions.length, 0, "failed activation must roll back selection action");
+		assert.equal(hostThrow.views.size, 0, "failed activation must roll back overview view");
+		assert.equal(docPtrDelta, 0);
+		assert.equal(docKeyDelta, 0);
+
+		// 3. Pre-aborted ctx.signal -> early return with 0 registrations
+		const hostPreAbort = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		hostPreAbort.controller.abort();
+		const noopDispose = await activateFrontend(hostPreAbort.ctx);
+		assert.equal(hostPreAbort.decorators.length, 0, "pre-aborted signal must register 0 decorators");
+		assert.equal(hostPreAbort.selectionActions.length, 0, "pre-aborted signal must register 0 selection actions");
+		assert.equal(hostPreAbort.views.size, 0);
+		noopDispose();
+
+		// 4. Abort mid-await during refreshIndex -> cleans up all registrations and 0 leaked signal abort listeners
+		const hostMidAbort = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const origMidCall = hostMidAbort.ctx.call;
+		hostMidAbort.ctx.call = (async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.index") {
+				hostMidAbort.controller.abort();
+			}
+			return origMidCall<T>(op, input);
+		}) as PluginFrontendContext["call"];
+		await activateFrontend(hostMidAbort.ctx);
+		assert.equal(hostMidAbort.decorators.length, 0, "abort during initial refreshIndex must dispose registrations");
+		assert.equal(hostMidAbort.selectionActions.length, 0);
+		assert.equal(hostMidAbort.views.size, 0);
+
+		// 5. Manual dispose() removes ctx.signal abort listener cleanly
+		const hostSig = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		let abortListenersDelta = 0;
+		const origSigAdd = hostSig.ctx.signal.addEventListener.bind(hostSig.ctx.signal);
+		const origSigRemove = hostSig.ctx.signal.removeEventListener.bind(hostSig.ctx.signal);
+		hostSig.ctx.signal.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+			if (type === "abort") abortListenersDelta++;
+			return origSigAdd(type, listener, opts);
+		}) as typeof hostSig.ctx.signal.addEventListener;
+		hostSig.ctx.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+			if (type === "abort") abortListenersDelta--;
+			return origSigRemove(type, listener, opts);
+		}) as typeof hostSig.ctx.signal.removeEventListener;
+
+		const disposeSig = await activateFrontend(hostSig.ctx);
+		assert.equal(abortListenersDelta, 1);
+		disposeSig();
+		assert.equal(abortListenersDelta, 0, "manual dispose() must remove abort listener from ctx.signal");
+	});
+});
+
+test("v1.2.0 D9 (W2): out-of-order refreshIndex responses never restore deleted or muted highlights and still accept revision 0 after restart", async () => {
+	await withDom(async () => {
+		const host = createMockFrontendHost({ entries: [SAMPLE_COPI] });
+		const resyncListeners: Array<() => void> = [];
+		host.ctx.onResync = (listener) => {
+			resyncListeners.push(listener);
+			return () => {
+				const idx = resyncListeners.indexOf(listener);
+				if (idx >= 0) resyncListeners.splice(idx, 1);
+			};
+		};
+
+		let indexCallNum = 0;
+		const pendingResolvers: Array<(res: unknown) => void> = [];
+		const origCall = host.ctx.call;
+		host.ctx.call = (async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.index") {
+				indexCallNum++;
+				if (indexCallNum === 1) {
+					return origCall<T>(op, input);
+				}
+				return await new Promise<T>((resolve) => {
+					pendingResolvers.push(resolve as (res: unknown) => void);
+				});
+			}
+			return origCall<T>(op, input);
+		}) as PluginFrontendContext["call"];
+
+		const dispose = await activateFrontend(host.ctx);
+		const dec = host.decorators[0]!;
+		assert.equal(dec.match("COPI returns cargo.", { scope: "teaching:settled" }).length, 1);
+
+		// Trigger refresh #1 (slow, stale: will return COPI unmuted) and refresh #2 (fast: COPI deleted/empty)
+		host.emitNotification("glossary.updated", { revision: 2, count: 1 });
+		host.emitNotification("glossary.updated", { revision: 3, count: 0 });
+		assert.equal(pendingResolvers.length, 2);
+
+		// Resolve #2 FIRST (deleted -> 0 matches)
+		pendingResolvers[1]!({ revision: 3, entries: [] });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(dec.match("COPI returns cargo.", { scope: "teaching:settled" }).length, 0);
+
+		// Resolve stale #1 SECOND (contains COPI) -> MUST be discarded!
+		pendingResolvers[0]!({
+			revision: 2,
+			entries: [
+				{
+					slug: "copi",
+					term: "COPI",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Stale COPI.",
+					courseTags: [],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-07-01T11:00:00.000Z",
+				},
+			],
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(
+			dec.match("COPI returns cargo.", { scope: "teaching:settled" }).length,
+			0,
+			"stale out-of-order refreshIndex response must never restore deleted/muted highlights",
+		);
+
+		// Subsequent resync after backend restart (revision resets to 0) MUST still apply cleanly!
+		for (const listener of resyncListeners) listener();
+		assert.equal(pendingResolvers.length, 3);
+		pendingResolvers[2]!({
+			revision: 0,
+			entries: [
+				{
+					slug: "copi",
+					term: "COPI",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Fresh after backend restart.",
+					courseTags: [],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-07-01T14:00:00.000Z",
+				},
+			],
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(
+			dec.match("COPI returns cargo.", { scope: "teaching:settled" }).length,
+			1,
+			"newer refresh with revision: 0 after backend restart must still apply",
+		);
+
+		dispose();
+	});
 });

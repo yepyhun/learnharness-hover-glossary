@@ -58,6 +58,7 @@ export async function activate(
 	ctx: PluginFrontendContext,
 	options: ActivateFrontendOptions = {},
 ): Promise<() => void> {
+	if (ctx.signal.aborted) return () => undefined;
 	const now = options.now ?? (() => Date.now());
 
 	let entriesList: GlossaryIndexItem[] = [];
@@ -70,7 +71,39 @@ export async function activate(
 	let activeSurface: PluginWidgetHandle<PluginSurfaceProps> | null = null;
 	let selectionActionHandle: (() => void) | null = null;
 	let registeredSelectionLabel: string | null = null;
+	let tooltip: GlossaryTooltipController | null = null;
+	const unregisters: Array<() => void> = [];
+	let refreshSeq = 0;
+	let appliedRefreshSeq = 0;
 	let disposed = false;
+
+	const dispose = () => {
+		if (disposed) return;
+		disposed = true;
+		ctx.signal.removeEventListener("abort", dispose);
+		tooltip?.dispose();
+		tooltip = null;
+		activeSurface?.dispose();
+		activeSurface = null;
+		if (selectionActionHandle) {
+			try {
+				selectionActionHandle();
+			} catch {
+				// best-effort cleanup
+			}
+			selectionActionHandle = null;
+			registeredSelectionLabel = null;
+		}
+		viewListeners.clear();
+		for (let i = unregisters.length - 1; i >= 0; i--) {
+			try {
+				unregisters[i]!();
+			} catch {
+				// best-effort cleanup
+			}
+		}
+		unregisters.length = 0;
+	};
 
 	const notifyViews = () => {
 		for (const listener of [...viewListeners]) {
@@ -98,9 +131,12 @@ export async function activate(
 
 	const refreshIndex = async () => {
 		if (disposed || ctx.signal.aborted) return;
+		const seq = ++refreshSeq;
 		try {
 			const res = await ctx.call<GlossaryIndexResponse>("glossary.index");
 			if (disposed || ctx.signal.aborted) return;
+			if (seq < appliedRefreshSeq) return;
+			appliedRefreshSeq = seq;
 			applyIndex(res);
 		} catch {
 			// Ignore transient load error during activation/resync
@@ -152,68 +188,6 @@ export async function activate(
 		});
 	};
 
-	const tooltip = new GlossaryTooltipController({
-		getEntry: (slug) => entriesBySlug.get(slug),
-		getLabels: () => currentLabels,
-		onMute: async (slug) => {
-			try {
-				await ctx.call("glossary.mute", { slug, muted: true });
-				await refreshIndex();
-			} catch {
-				// Avoid unhandled rejection on failed mute click
-			}
-		},
-		canAskInSideChat: () => isChatRoute(ctx.app.pathname()),
-		onAskInSideChat: (slug, trigger) => {
-			if (!isChatRoute(ctx.app.pathname())) return;
-			const entry = entriesBySlug.get(slug);
-			const holder =
-				trigger.element && typeof trigger.element.closest === "function"
-					? trigger.element.closest("[data-source-message-id]")
-					: null;
-			const liveAttr = holder?.getAttribute?.("data-source-message-id")?.trim();
-			const sourceMessageId =
-				liveAttr || (trigger.sourceMessageId && trigger.sourceMessageId.trim()) || undefined;
-			const termLabel = entry?.term || trigger.matchedText?.trim() || slug;
-			const quote = trigger.matchedText?.trim() || termLabel;
-			recordLookupSilent(slug);
-			ctx.app.openSideChat({
-				...(sourceMessageId ? { sourceMessageId } : {}),
-				quote,
-				anchor: null,
-			});
-		},
-		onSustainedHover: (slug) => {
-			recordLookupSilent(slug);
-		},
-		now,
-		isFinePointer: options.isFinePointer,
-	});
-
-	const unregisters: Array<() => void> = [];
-
-	// 1. Spoiler-safe inline decorator (Q2A + Q5B)
-	unregisters.push(
-		ctx.registerInlineDecorator({
-			id: "glossary-terms",
-			scopes: GLOSSARY_DECORATOR_SCOPES,
-			match(text, { scope }) {
-				if (SPOILER_PROMPT_SCOPES.has(scope)) return [];
-				return matcher.matchText(text);
-			},
-			onEnter(info) {
-				tooltip.handleEnter(info);
-			},
-			onLeave(info) {
-				tooltip.handleLeave(info);
-			},
-			onActivate(info) {
-				tooltip.closeImmediate();
-				openEntrySurface(info.key, info);
-			},
-		}),
-	);
-
 	// 2. SelectionToolbar "+ Glossary" action (dynamically synced with labels.addToGlossary)
 	const syncSelectionAction = (label: string) => {
 		if (disposed || ctx.signal.aborted) return;
@@ -257,95 +231,140 @@ export async function activate(
 		});
 		registeredSelectionLabel = label;
 	};
-	syncSelectionAction(currentLabels.addToGlossary);
 
-	// 3. Sidebar Overview View + Sidebar Launcher Action
-	unregisters.push(
-		ctx.registerView({
-			id: "overview",
-			name: "Hover Glossary",
-			mount: (container, mountSignal) =>
-				mountOverviewView(
-					{
-						ctx,
-						getSnapshot: () => ({ entries: entriesList, loadError }),
-						getLabels: () => currentLabels,
-						subscribe: (listener) => {
-							viewListeners.add(listener);
-							return () => viewListeners.delete(listener);
-						},
-						recordLookup: recordLookupSilent,
-						refreshIndex,
-						searchDebounceMs: options.searchDebounceMs,
-					},
-					container,
-					mountSignal,
-				),
-		}),
-	);
-
-	unregisters.push(
-		ctx.registerAction({
-			id: "open-glossary",
-			name: "Hover Glossary",
-			icon: GLOSSARY_ICON_SVG,
-			run: () => {
-				ctx.app.openView("overview");
+	try {
+		tooltip = new GlossaryTooltipController({
+			getEntry: (slug) => entriesBySlug.get(slug),
+			getLabels: () => currentLabels,
+			onMute: async (slug) => {
+				try {
+					await ctx.call("glossary.mute", { slug, muted: true });
+					await refreshIndex();
+				} catch {
+					// Avoid unhandled rejection on failed mute click
+				}
 			},
-		}),
-	);
+			canAskInSideChat: () => isChatRoute(ctx.app.pathname()),
+			onAskInSideChat: (slug, trigger) => {
+				if (!isChatRoute(ctx.app.pathname())) return;
+				const entry = entriesBySlug.get(slug);
+				const holder =
+					trigger.element && typeof trigger.element.closest === "function"
+						? trigger.element.closest("[data-source-message-id]")
+						: null;
+				const liveAttr = holder?.getAttribute?.("data-source-message-id")?.trim();
+				const sourceMessageId =
+					liveAttr || (trigger.sourceMessageId && trigger.sourceMessageId.trim()) || undefined;
+				const termLabel = entry?.term || trigger.matchedText?.trim() || slug;
+				const quote = trigger.matchedText?.trim() || termLabel;
+				recordLookupSilent(slug);
+				ctx.app.openSideChat({
+					...(sourceMessageId ? { sourceMessageId } : {}),
+					quote,
+					anchor: null,
+				});
+			},
+			onSustainedHover: (slug) => {
+				recordLookupSilent(slug);
+			},
+			now,
+			isFinePointer: options.isFinePointer,
+		});
 
-	unregisters.push(
-		ctx.placeAction({
-			id: "concept-glossary-sidebar",
-			actionId: "open-glossary",
-			location: "sidebar",
-		}),
-	);
+		// 1. Spoiler-safe inline decorator (Q2A + Q5B)
+		unregisters.push(
+			ctx.registerInlineDecorator({
+				id: "glossary-terms",
+				scopes: GLOSSARY_DECORATOR_SCOPES,
+				match(text, { scope }) {
+					if (SPOILER_PROMPT_SCOPES.has(scope)) return [];
+					return matcher.matchText(text);
+				},
+				onEnter(info) {
+					tooltip?.handleEnter(info);
+				},
+				onLeave(info) {
+					tooltip?.handleLeave(info);
+				},
+				onActivate(info) {
+					tooltip?.closeImmediate();
+					openEntrySurface(info.key, info);
+				},
+			}),
+		);
 
-	// 4. Live backend notifications + reconnect resync
-	unregisters.push(
-		ctx.onNotification((event) => {
-			if (event.topic === GLOSSARY_UPDATED_TOPIC) {
+		syncSelectionAction(currentLabels.addToGlossary);
+
+		// 3. Sidebar Overview View + Sidebar Launcher Action
+		unregisters.push(
+			ctx.registerView({
+				id: "overview",
+				name: "Hover Glossary",
+				mount: (container, mountSignal) =>
+					mountOverviewView(
+						{
+							ctx,
+							getSnapshot: () => ({ entries: entriesList, loadError }),
+							getLabels: () => currentLabels,
+							subscribe: (listener) => {
+								viewListeners.add(listener);
+								return () => viewListeners.delete(listener);
+							},
+							recordLookup: recordLookupSilent,
+							refreshIndex,
+							searchDebounceMs: options.searchDebounceMs,
+						},
+						container,
+						mountSignal,
+					),
+			}),
+		);
+
+		unregisters.push(
+			ctx.registerAction({
+				id: "open-glossary",
+				name: "Hover Glossary",
+				icon: GLOSSARY_ICON_SVG,
+				run: () => {
+					ctx.app.openView("overview");
+				},
+			}),
+		);
+
+		unregisters.push(
+			ctx.placeAction({
+				id: "concept-glossary-sidebar",
+				actionId: "open-glossary",
+				location: "sidebar",
+			}),
+		);
+
+		// 4. Live backend notifications + reconnect resync
+		unregisters.push(
+			ctx.onNotification((event) => {
+				if (event.topic === GLOSSARY_UPDATED_TOPIC) {
+					void refreshIndex();
+				}
+			}),
+		);
+		unregisters.push(
+			ctx.onResync(() => {
 				void refreshIndex();
-			}
-		}),
-	);
-	unregisters.push(
-		ctx.onResync(() => {
-			void refreshIndex();
-		}),
-	);
+			}),
+		);
 
-	// Initial index load
-	await refreshIndex();
-
-	const dispose = () => {
-		if (disposed) return;
-		disposed = true;
-		tooltip.dispose();
-		activeSurface?.dispose();
-		activeSurface = null;
-		if (selectionActionHandle) {
-			try {
-				selectionActionHandle();
-			} catch {
-				// best-effort cleanup
-			}
-			selectionActionHandle = null;
-			registeredSelectionLabel = null;
+		// Initial index load
+		await refreshIndex();
+		if (ctx.signal.aborted) {
+			dispose();
+			return dispose;
 		}
-		viewListeners.clear();
-		for (let i = unregisters.length - 1; i >= 0; i--) {
-			try {
-				unregisters[i]!();
-			} catch {
-				// best-effort cleanup
-			}
-		}
-	};
 
-	ctx.cleanup(dispose);
-	ctx.signal.addEventListener("abort", dispose, { once: true });
-	return dispose;
+		ctx.cleanup(dispose);
+		ctx.signal.addEventListener("abort", dispose, { once: true });
+		return dispose;
+	} catch (err) {
+		dispose();
+		throw err;
+	}
 }

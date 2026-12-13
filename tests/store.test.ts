@@ -1,15 +1,31 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { GlossaryStore, loadLocaleOverrides } from "../src/store.ts";
+import { GlossaryStore, loadLocaleOverrides, renameWithRetrySync } from "../src/store.ts";
 import {
 	LOOKUP_COOLDOWN_MS,
 	MAX_LOCALE_LABEL_LEN,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SLUG_LEN,
+	disambiguateSlug,
+	entryEditFingerprint,
 	slugifyTerm,
 } from "../src/types.ts";
+
+const nodeFsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+
+function patchRenameSync(fn: typeof fs.renameSync): () => void {
+	const orig = nodeFsCjs.renameSync;
+	nodeFsCjs.renameSync = fn;
+	syncBuiltinESMExports();
+	return () => {
+		nodeFsCjs.renameSync = orig;
+		syncBuiltinESMExports();
+	};
+}
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-store-test-"));
@@ -1655,5 +1671,555 @@ test("v1.1.1: polarity/charge edge signs (+, -, \u2212) never collide in slugify
 			quickSummary: "Standalone minus end.",
 		});
 		assert.equal(s6b.count, 2, "polarity-edge incoming '- vég' must not cross-merge into 'mínusz vég'");
+	});
+});
+
+test("v1.2.0 D1 (B1 + W6): corrupt recovery preserves .bak when quarantine/persist fail, fresh start tracks disk stat, retry revalidates disk", async () => {
+	await withTempDir(async (dir) => {
+		// Case 1: Quarantine fails (non-empty dir at quarantinePath), primary rewrite succeeds -> .bak MUST stay valid!
+		const case1Dir = path.join(dir, "b1-case1");
+		const clock = Date.parse("2026-09-01T12:00:00.000Z");
+		const store1 = new GlossaryStore(case1Dir, { now: () => clock });
+		store1.load();
+		await store1.upsert({ term: "COPI", quickSummary: "Retrograde vesicle coat." });
+		await store1.upsert({ term: "COPII", quickSummary: "Anterograde vesicle coat." });
+
+		const validBakBefore = fs.readFileSync(store1.backupPath, "utf8");
+		assert.ok(validBakBefore.includes("COPI"));
+
+		// Corrupt primary AND block quarantine rename deterministically with a non-empty directory
+		const corruptPayload = '{"version": 1, "entries": {"broken": ';
+		fs.writeFileSync(store1.filePath, corruptPayload, "utf8");
+		const ts = new Date(clock).toISOString().replace(/[:.]/g, "-");
+		const quarantineDir = path.join(case1Dir, `glossary.corrupt.${ts}.json`);
+		fs.mkdirSync(quarantineDir);
+		fs.writeFileSync(path.join(quarantineDir, "lock.txt"), "keep", "utf8");
+
+		const rec1 = new GlossaryStore(case1Dir, { now: () => clock });
+		rec1.load();
+		assert.equal(fs.readFileSync(store1.backupPath, "utf8"), validBakBefore, ".bak must stay byte-for-byte valid when quarantine fails");
+		assert.ok(rec1.get("copi"), "recovered entry must be present");
+		assert.ok(rec1.loadError?.includes("recovered from backup"));
+
+		// Case 2: Both quarantine rename AND primary replacement rename fail -> RAM preserves recovered entries, .bak stays untouched,
+		// and subsequent upsert after lock clears replaces corrupt primary WITHOUT copying corrupt primary over .bak!
+		const case2Dir = path.join(dir, "b1-case2");
+		const store2 = new GlossaryStore(case2Dir, { now: () => clock });
+		store2.load();
+		await store2.upsert({ term: "SNARE", quickSummary: "Vesicle fusion complex." });
+		await store2.upsert({ term: "Dynamin", quickSummary: "Scission GTPase." });
+		const validBak2 = fs.readFileSync(store2.backupPath, "utf8");
+		fs.writeFileSync(store2.filePath, corruptPayload, "utf8");
+
+		const origRename = nodeFsCjs.renameSync;
+		let failRenames = true;
+		let interceptedRenames = 0;
+		const restoreRename2 = patchRenameSync(((src: fs.PathLike, dest: fs.PathLike) => {
+			if (failRenames && (String(src) === store2.filePath || String(dest) === store2.filePath)) {
+				interceptedRenames++;
+				const err = Object.assign(new Error("simulated EBUSY"), { code: "EBUSY" });
+				throw err;
+			}
+			return origRename(src, dest);
+		}) as typeof fs.renameSync);
+		try {
+			const rec2 = new GlossaryStore(case2Dir, { now: () => clock });
+			rec2.load();
+			assert.ok(interceptedRenames >= 2, `fault injection must intercept both quarantine and persist renames, got ${interceptedRenames}`);
+			assert.equal(rec2.count, 1, "failed primary rewrite must preserve recovered .bak entries in RAM (never wipe to empty)");
+			assert.ok(rec2.get("snare"), "SNARE from .bak must stay in RAM");
+			assert.equal(fs.readFileSync(store2.backupPath, "utf8"), validBak2, ".bak must remain untouched on failed recovery rewrite");
+			assert.ok(rec2.loadError?.includes("recovered from backup"));
+			assert.ok(rec2.loadError?.includes("pending primary replacement"));
+
+			// Lock clears -> subsequent upsert must NOT copy corrupt primary over .bak!
+			failRenames = false;
+			const afterWrite = await rec2.upsert({ term: "Clathrin", quickSummary: "Coat triskelion." });
+			assert.equal(afterWrite.created, true);
+			assert.equal(fs.readFileSync(store2.backupPath, "utf8"), validBak2, "first write after corrupt recovery must NOT overwrite .bak with corrupt primary");
+			assert.equal(JSON.parse(fs.readFileSync(store2.filePath, "utf8")).entries.clathrin.term, "Clathrin");
+		} finally {
+			restoreRename2();
+		}
+
+		// Case 3: Corrupt primary + NO .bak + quarantine rename failure -> fresh start tracks real disk stat so next write does NOT brick!
+		const case3Dir = path.join(dir, "b1-case3");
+		fs.mkdirSync(case3Dir, { recursive: true });
+		const primary3 = path.join(case3Dir, "glossary.json");
+		fs.writeFileSync(primary3, corruptPayload, "utf8");
+		const qDir3 = path.join(case3Dir, `glossary.corrupt.${ts}.json`);
+		fs.mkdirSync(qDir3);
+		fs.writeFileSync(path.join(qDir3, "lock.txt"), "keep", "utf8");
+
+		const freshStore = new GlossaryStore(case3Dir, { now: () => clock });
+		freshStore.load();
+		assert.equal(freshStore.count, 0);
+		assert.ok(freshStore.loadError?.includes("started fresh"));
+		// Must succeed without bricking in syncFromDisk({ failClosed: true }) and must NOT copy corrupt primary to .bak!
+		const savedFresh = await freshStore.upsert({ term: "ATP", quickSummary: "Cellular energy currency." });
+		assert.equal(savedFresh.created, true);
+		assert.equal(fs.existsSync(freshStore.backupPath), false, "fresh start over unquarantined corrupt primary must not copy corrupt file to .bak");
+		assert.ok(freshStore.get("atp"));
+
+		// Case 4 (W6): renameWithRetrySync invokes beforeRetry between retryable failures; persistSync aborts if disk changed during retry backoff
+		const case4Dir = path.join(dir, "w6-case4");
+		const store4 = new GlossaryStore(case4Dir, { now: () => clock });
+		store4.load();
+		await store4.upsert({ term: "Rab5", quickSummary: "Early endosome GTPase." });
+
+		const origRename4 = nodeFsCjs.renameSync;
+		let attempts = 0;
+		const restoreRename4 = patchRenameSync(((src: fs.PathLike, dest: fs.PathLike) => {
+			if (String(dest) === store4.filePath) {
+				attempts++;
+				if (attempts === 1) {
+					// Simulate external concurrent write modifying glossary.json during retry backoff
+					const externalDoc = JSON.parse(fs.readFileSync(store4.filePath, "utf8")) as {
+						version: number;
+						entries: Record<string, unknown>;
+						watermarks: Record<string, unknown>;
+					};
+					externalDoc.entries["ext-peer"] = {
+						slug: "ext-peer",
+						term: "ExtPeer",
+						kind: "concept",
+						aliases: [],
+						quickSummary: "Written externally during retry backoff.",
+						detailsByCourse: [],
+						sources: [],
+						muted: false,
+						lookupCount: 0,
+						createdAt: "2026-09-01T12:00:00.000Z",
+						updatedAt: "2026-09-01T12:00:00.000Z",
+					};
+					const extTmp = path.join(case4Dir, ".ext-swap.tmp");
+					fs.writeFileSync(extTmp, JSON.stringify(externalDoc, null, 2), "utf8");
+					origRename4(extTmp, store4.filePath);
+					throw Object.assign(new Error("transient EBUSY"), { code: "EBUSY" });
+				}
+			}
+			return origRename4(src, dest);
+		}) as typeof fs.renameSync);
+		try {
+			await assert.rejects(
+				() => store4.upsert({ term: "Rab7", quickSummary: "Late endosome GTPase." }),
+				/changed externally during write/i,
+			);
+			const diskAfter = JSON.parse(fs.readFileSync(store4.filePath, "utf8")) as { entries: Record<string, unknown> };
+			assert.ok(diskAfter.entries["ext-peer"], "external write during retry backoff must not be clobbered");
+			assert.equal(diskAfter.entries["rab7"], undefined);
+		} finally {
+			restoreRename4();
+		}
+
+		// Direct unit proof of renameWithRetrySync beforeRetry callback
+		let beforeRetryCalls = 0;
+		const tmpSrc = path.join(case4Dir, "w6-src.txt");
+		const tmpDst = path.join(case4Dir, "w6-dst.txt");
+		fs.writeFileSync(tmpSrc, "hello", "utf8");
+		let renameCalls = 0;
+		const restoreRename5 = patchRenameSync(((src: fs.PathLike, dest: fs.PathLike) => {
+			if (String(src) === tmpSrc) {
+				renameCalls++;
+				if (renameCalls === 1) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+			}
+			return origRename4(src, dest);
+		}) as typeof fs.renameSync);
+		try {
+			renameWithRetrySync(tmpSrc, tmpDst, () => {
+				beforeRetryCalls++;
+			});
+			assert.equal(beforeRetryCalls, 1, "beforeRetry must run before retry attempt 2");
+			assert.equal(fs.readFileSync(tmpDst, "utf8"), "hello");
+		} finally {
+			restoreRename5();
+		}
+	});
+});
+
+test("v1.2.0 D2 (B2): course detail A -> B -> A preserves accumulated history without truncation", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		await store.upsert({
+			term: "Lysosome",
+			quickSummary: "Acidic degradation organelle.",
+			courseTag: "Cell Biology",
+			detail: "Note A: pH 4.8 lumen.",
+		});
+		await store.upsert({
+			term: "Lysosome",
+			quickSummary: "Acidic degradation organelle.",
+			courseTag: "Cell Biology",
+			detail: "Note B: M6P receptor sorting.",
+		});
+		assert.equal(
+			store.get("lysosome")?.detailsByCourse[0]?.markdown,
+			"Note A: pH 4.8 lumen.\n\nNote B: M6P receptor sorting.",
+		);
+
+		// Re-submitting substring "Note A" must be a lossless no-op (MUST NOT delete Note B!)
+		const reSubmitA = await store.upsert({
+			term: "Lysosome",
+			quickSummary: "Acidic degradation organelle.",
+			courseTag: "cell biology",
+			detail: "Note A: pH 4.8 lumen.",
+		});
+		assert.equal(
+			reSubmitA.entry.detailsByCourse[0]?.markdown,
+			"Note A: pH 4.8 lumen.\n\nNote B: M6P receptor sorting.",
+			"re-submitting an already-contained detail substring must preserve accumulated history",
+		);
+		assert.equal(reSubmitA.entry.detailsByCourse[0]?.courseTag, "Cell Biology");
+
+		// Strict superset incoming replaces cleanly without duplicating A\n\nB
+		const superset = await store.upsert({
+			term: "Lysosome",
+			quickSummary: "Acidic degradation organelle.",
+			courseTag: "Cell Biology",
+			detail: "Note A: pH 4.8 lumen.\n\nNote B: M6P receptor sorting.\n\nNote C: Autophagy.",
+		});
+		assert.equal(
+			superset.entry.detailsByCourse[0]?.markdown,
+			"Note A: pH 4.8 lumen.\n\nNote B: M6P receptor sorting.\n\nNote C: Autophagy.",
+		);
+
+		// Explicit replaceCollections: true still replaces as requested
+		const replaced = await store.upsert({
+			term: "Lysosome",
+			quickSummary: "Acidic degradation organelle.",
+			courseTag: "Cell Biology",
+			detail: "Fresh manual note.",
+			replaceCollections: true,
+		});
+		assert.equal(replaced.entry.detailsByCourse[0]?.markdown, "Fresh manual note.");
+	});
+});
+
+test("v1.2.0 D4 (B4): direct slug collision disambiguation (CO/Co, G1/S vs G1-S, cAMP/Camp), shared identity key, and <= MAX_SLUG_LEN fallback", async () => {
+	await withTempDir(async (dir) => {
+		// 1. Fresh store: CO vs Co, G1/S vs G1-S, cAMP vs Camp -> 2 distinct entries each, repeated updates merge cleanly
+		const s1 = new GlossaryStore(path.join(dir, "s1"));
+		s1.load();
+		const co1 = await s1.upsert({ term: "CO", quickSummary: "Carbon monoxide." });
+		const co2 = await s1.upsert({ term: "Co", quickSummary: "Cobalt element." });
+		assert.equal(s1.count, 2, "CO and Co must not overwrite each other");
+		assert.notEqual(co1.entry.slug, co2.entry.slug);
+		assert.equal(s1.get(co1.entry.slug)?.term, "CO");
+		assert.equal(s1.get(co2.entry.slug)?.term, "Co");
+
+		// Repeated upsert merges into the matching disambiguated entry (count stays 2)
+		const co2Again = await s1.upsert({
+			term: "Co",
+			quickSummary: "Cobalt element.",
+			courseTag: "Chemistry",
+			detail: "Transition metal Z=27.",
+		});
+		assert.equal(co2Again.created, false);
+		assert.equal(co2Again.entry.slug, co2.entry.slug);
+		assert.equal(s1.count, 2);
+
+		const co1Again = await s1.upsert({
+			term: "CO",
+			quickSummary: "Carbon monoxide.",
+			courseTag: "Physiology",
+			detail: "Binds hemoglobin tightly.",
+		});
+		assert.equal(co1Again.created, false);
+		assert.equal(co1Again.entry.slug, co1.entry.slug);
+		assert.equal(s1.count, 2);
+
+		// G1/S vs G1-S and cAMP vs Camp via intra-batch upsertBatch
+		const batch = await s1.upsertBatch([
+			{ term: "G1/S", quickSummary: "Cell cycle restriction transition." },
+			{ term: "G1-S", quickSummary: "Hyphenated G1-S marker." },
+			{ term: "cAMP", quickSummary: "Cyclic adenosine monophosphate." },
+			{ term: "Camp", quickSummary: "Base camp prose term." },
+		]);
+		assert.equal(batch.createdCount, 4, "G1/S, G1-S, cAMP, Camp must all create distinct entries in one batch");
+		assert.equal(s1.count, 6);
+
+		// 2. Shared canonicalIdentityKey for prose space/hyphen collision against incompatible primary entry
+		const s2 = new GlossaryStore(path.join(dir, "s2"));
+		s2.load();
+		await s2.upsert({ term: "A/B test", quickSummary: "Slash-separated A/B test." });
+		const dashRes = await s2.upsert({ term: "A-B test", quickSummary: "Hyphenated A-B test." });
+		const spaceRes = await s2.upsert({
+			term: "A B test",
+			quickSummary: "Spaced A B test.",
+			courseTag: "Stats",
+			detail: "Merged detail.",
+		});
+		assert.equal(s2.count, 2, "A/B test stays separate, while A-B test and A B test share canonicalIdentityKey and merge");
+		assert.equal(dashRes.entry.slug, spaceRes.entry.slug);
+		assert.equal(spaceRes.created, false);
+
+		// 3. Long colliding term (>= 90 chars) + forced occupied disambiguated slot -> fallback -2 stays <= MAX_SLUG_LEN (96) and merges on retry!
+		const s3 = new GlossaryStore(path.join(dir, "s3"));
+		s3.load();
+		const longPrefix = "LongScientificConceptName".repeat(3); // 75 chars
+		const longTermSlash = `${longPrefix} A/B`;
+		const longTermDash = `${longPrefix} A-B`;
+		const rPrimary = await s3.upsert({ term: longTermSlash, quickSummary: "Slash version." });
+		// Pre-occupy the first disambiguated slug with an unrelated entry to force fallback "-2" probe
+		const expectedFirstDisambig = disambiguateSlug(rPrimary.entry.slug, longTermDash.toLowerCase().replace(/[\s-]+/g, " ").trim());
+		await s3.upsert({
+			slug: expectedFirstDisambig,
+			term: "Unrelated Occupant",
+			quickSummary: "Blocks primary disambiguated hash slot.",
+		});
+		const rFallback = await s3.upsert({ term: longTermDash, quickSummary: "Dash version." });
+		assert.ok(rFallback.entry.slug.length <= MAX_SLUG_LEN, `fallback slug must stay <= ${MAX_SLUG_LEN}, got ${rFallback.entry.slug.length}`);
+		assert.ok(rFallback.entry.slug.endsWith("-2"), `expected -2 fallback suffix, got ${rFallback.entry.slug}`);
+
+		// Repeat upsert of longTermDash MUST merge into the compatible -2 slot (never mint -3!)
+		const rFallbackAgain = await s3.upsert({
+			term: longTermDash,
+			quickSummary: "Dash version.",
+			courseTag: "Lab",
+			detail: "Second note.",
+		});
+		assert.equal(rFallbackAgain.created, false);
+		assert.equal(rFallbackAgain.entry.slug, rFallback.entry.slug, "compatible -2 fallback slot must be reused");
+
+		// Reload round-trip verifies <= MAX_SLUG_LEN entry is not dropped on load()
+		const s3Reload = new GlossaryStore(path.join(dir, "s3"));
+		s3Reload.load();
+		assert.ok(s3Reload.get(rFallback.entry.slug), "long fallback slug must survive load() round-trip");
+
+		// 4. Legitimate v1.1.0/v1.1.1 merges remain 1 entry
+		const s4 = new GlossaryStore(path.join(dir, "s4"));
+		s4.load();
+		await s4.upsert({ term: "Lizosz\u00f3ma", quickSummary: "Organelle." });
+		await s4.upsert({ term: "lizoszoma", quickSummary: "Organelle." });
+		await s4.upsert({ term: "Calgary\u2013Cambridge Guide", quickSummary: "Framework." });
+		await s4.upsert({ term: "Calgary-Cambridge Guide", quickSummary: "Framework." });
+		await s4.upsert({ term: "Ca\u00b2\u207a", quickSummary: "Calcium ion." });
+		await s4.upsert({ term: "Ca2+", quickSummary: "Calcium ion." });
+		assert.equal(s4.count, 3, "legitimate diacritic/en-dash/superscript variants must still merge to 1 entry each");
+	});
+});
+
+test("v1.2.0 D5 (W4): renaming Mitosis -> Meiosis keeps renamed entry intact when Mitosis or Meiosis is later extracted", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		const created = await store.upsert({
+			term: "Mitosis",
+			quickSummary: "Somatic nuclear division.",
+			summaryOrigin: "user",
+		});
+		assert.equal(created.entry.slug, "mitosis");
+
+		// Manual rename keeps slug "mitosis" but changes term to "Meiosis"
+		await store.upsert({
+			slug: "mitosis",
+			term: "Meiosis",
+			quickSummary: "Reductional gamete division.",
+			summaryOrigin: "user",
+			replaceCollections: true,
+		});
+		assert.equal(store.get("mitosis")?.term, "Meiosis");
+
+		// Background extraction of "Mitosis" (slug: undefined) MUST NOT attach to renamed Meiosis!
+		const mitosisExtracted = await store.upsert({
+			term: "Mitosis",
+			quickSummary: "Equational somatic division.",
+			summaryOrigin: "llm",
+			courseTag: "Cell Biology",
+			detail: "Produces two diploid daughter cells.",
+			preserveExistingSummary: true,
+		});
+		assert.equal(store.count, 2, "Mitosis must create a separate entry instead of attaching to renamed Meiosis");
+		assert.notEqual(mitosisExtracted.entry.slug, "mitosis");
+		assert.equal(store.get("mitosis")?.term, "Meiosis");
+		assert.equal(store.get("mitosis")?.detailsByCourse.length, 0, "renamed Meiosis must remain untouched");
+
+		// Subsequent Mitosis extraction merges into the new Mitosis entry
+		const mitosisAgain = await store.upsert({
+			term: "Mitosis",
+			quickSummary: "Equational somatic division.",
+			summaryOrigin: "llm",
+			courseTag: "Genetics",
+			detail: "Spindle checkpoint controls anaphase.",
+			preserveExistingSummary: true,
+		});
+		assert.equal(mitosisAgain.created, false);
+		assert.equal(mitosisAgain.entry.slug, mitosisExtracted.entry.slug);
+		assert.equal(store.count, 2);
+
+		// Background extraction of "Meiosis" (slug: undefined) resolves via Tier 1 into the renamed entry at slug "mitosis"!
+		const meiosisExtracted = await store.upsert({
+			term: "Meiosis",
+			quickSummary: "LLM meiosis summary.",
+			summaryOrigin: "llm",
+			courseTag: "Genetics",
+			detail: "Crossing over in prophase I.",
+			preserveExistingSummary: true,
+		});
+		assert.equal(meiosisExtracted.created, false);
+		assert.equal(meiosisExtracted.entry.slug, "mitosis");
+		assert.equal(store.count, 2);
+		assert.equal(store.get("mitosis")?.detailsByCourse.length, 1);
+	});
+});
+
+test("v1.2.0 D6 (W3): bidirectional Tier 2 conflict guard rejects conflicting 2a + 2b targets while allowing reinforcing match", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		await store.upsert({
+			term: "Alpha Process",
+			aliases: ["Shared Variant"],
+			quickSummary: "First biological process.",
+		});
+		await store.upsert({
+			term: "Beta Process",
+			aliases: [],
+			quickSummary: "Second biological process.",
+		});
+
+		// Direction 2a hits Alpha Process (via alias "Shared Variant"), Direction 2b hits Beta Process (via incoming alias "Beta Process")
+		// -> Conflicting evidence must fail safe and create a 3rd entry instead of silently merging into Alpha Process!
+		const conflictRes = await store.upsert({
+			term: "Shared Variant",
+			aliases: ["Beta Process"],
+			quickSummary: "Ambiguous incoming concept.",
+		});
+		assert.equal(conflictRes.created, true, "conflicting 2a + 2b targets must create distinct entry");
+		assert.equal(store.count, 3);
+
+		// Reinforcing 2a + 2b pointing to the EXACT SAME entry still merges cleanly
+		await store.upsert({
+			term: "Gamma Pathway",
+			aliases: ["Gamma Cascade"],
+			quickSummary: "Single target pathway.",
+		});
+		const reinforceRes = await store.upsert({
+			term: "Gamma Cascade",
+			aliases: ["Gamma Pathway"],
+			quickSummary: "Duplicate reinforcing summary.",
+			courseTag: "Signaling",
+			detail: "Extra note.",
+		});
+		assert.equal(reinforceRes.created, false, "reinforcing 2a + 2b pointing to same entry must still merge");
+		assert.equal(reinforceRes.entry.slug, "gamma-pathway");
+		assert.equal(store.count, 4);
+	});
+});
+
+test("v1.2.0 D7-store (B5): optimistic concurrency rejects stale edits (including frozen-clock same-ms), empty guards, and concurrent deletes while allowing silent lookup", async () => {
+	await withTempDir(async (dir) => {
+		let clock = Date.parse("2026-09-10T10:00:00.000Z");
+		const store = new GlossaryStore(dir, { now: () => clock });
+		store.load();
+
+		const initial = await store.upsert({
+			term: "Glycolysis",
+			kind: "process",
+			aliases: ["EMP pathway"],
+			quickSummary: "Cytosolic breakdown of glucose to pyruvate.",
+			processSteps: ["Hexokinase step"],
+			courseTag: "Biochemistry",
+			detail: "Yields 2 net ATP.",
+		});
+		const snap0 = initial.entry;
+		const fp0 = entryEditFingerprint(snap0);
+
+		// Silent lookup must NOT change edit fingerprint or cause false conflict
+		await store.recordLookup(snap0.slug);
+		const afterLookup = store.get(snap0.slug)!;
+		assert.equal(afterLookup.lookupCount, 1);
+		assert.equal(entryEditFingerprint(afterLookup), fp0, "lookupCount/lastLookedUpAt must not alter entryEditFingerprint");
+
+		// Valid optimistic edit with matching expectedUpdatedAt + expectedFingerprint succeeds even after recordLookup
+		const cleanEdit = await store.upsert({
+			slug: snap0.slug,
+			term: "Glycolysis",
+			kind: "process",
+			aliases: ["EMP pathway", "Embden-Meyerhof"],
+			quickSummary: "Updated cytosolic breakdown of glucose to pyruvate.",
+			replaceCollections: true,
+			expectedUpdatedAt: snap0.updatedAt,
+			expectedFingerprint: fp0,
+		});
+		const snap1 = cleanEdit.entry;
+		const fp1 = entryEditFingerprint(snap1);
+
+		// Frozen clock (same millisecond updatedAt!) concurrent background extraction adds alias + detail
+		await store.upsert({
+			term: "Glycolysis",
+			quickSummary: "Background summary.",
+			summaryOrigin: "llm",
+			aliases: ["Background Alias"],
+			courseTag: "Metabolism",
+			detail: "Background extracted note.",
+			preserveExistingSummary: true,
+		});
+		assert.equal(store.get(snap1.slug)?.updatedAt, snap1.updatedAt, "test must prove frozen-clock same-ms conflict");
+
+		// Stale editor submit with snap1.updatedAt + fp1 MUST reject and preserve background data!
+		await assert.rejects(
+			() =>
+				store.upsert({
+					slug: snap1.slug,
+					term: "Glycolysis",
+					quickSummary: "Stale edit that would wipe background notes.",
+					aliases: ["EMP pathway"],
+					replaceCollections: true,
+					expectedUpdatedAt: snap1.updatedAt,
+					expectedFingerprint: fp1,
+				}),
+			/modified concurrently/i,
+		);
+		const preserved = store.get(snap1.slug)!;
+		assert.ok(preserved.aliases.includes("Background Alias"), "background alias must survive rejected stale edit");
+		assert.ok(
+			preserved.detailsByCourse.some((d) => d.courseTag === "Metabolism"),
+			"background course detail must survive rejected stale edit",
+		);
+
+		// Fail-closed validation on empty or non-string expectedUpdatedAt / expectedFingerprint
+		for (const badVal of ["", "   ", 123, null]) {
+			await assert.rejects(
+				() =>
+					store.upsert({
+						slug: snap1.slug,
+						term: "Glycolysis",
+						quickSummary: "Invalid guard.",
+						expectedUpdatedAt: badVal as unknown as string,
+					}),
+				/Invalid expectedUpdatedAt/i,
+			);
+			await assert.rejects(
+				() =>
+					store.upsert({
+						slug: snap1.slug,
+						term: "Glycolysis",
+						quickSummary: "Invalid guard.",
+						expectedFingerprint: badVal as unknown as string,
+					}),
+				/Invalid expectedFingerprint/i,
+			);
+		}
+
+		// Concurrent delete rejects stale save with deleted-while-editing error
+		const latest = store.get(snap1.slug)!;
+		await store.delete(snap1.slug);
+		await assert.rejects(
+			() =>
+				store.upsert({
+					slug: snap1.slug,
+					term: "Glycolysis",
+					quickSummary: "Save after concurrent delete.",
+					replaceCollections: true,
+					expectedUpdatedAt: latest.updatedAt,
+					expectedFingerprint: entryEditFingerprint(latest),
+				}),
+			/deleted while editing/i,
+		);
 	});
 });
