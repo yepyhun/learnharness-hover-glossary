@@ -26,7 +26,7 @@ import {
 	seedFromGraph,
 } from "../src/extractor.ts";
 import { GlossaryStore } from "../src/store.ts";
-import { MAX_QUICK_SUMMARY_LEN } from "../src/types.ts";
+import { MAX_QUICK_SUMMARY_LEN, MAX_SENSE_LABEL_LEN } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-extractor-test-"));
@@ -1769,5 +1769,89 @@ test("v1.2.0 D3 (B3): budgeted delta batching, >12k main & side turn chunking, c
 		ext4.dispose();
 		assert.equal(catalogCalls4, 2, "unconfigured status on chunk 2 must halt cleanly without re-queue loop");
 		assert.equal(store4.getChatMessageWatermark("chat-unconf"), 1, "uncompleted chunked turn watermark must remain at 1");
+	});
+});
+
+test("v1.3.0 MK-8: P1 surfaces all colliding senses with [senseLabel] + summary preview, polysemy prompt & senseLabel parsing", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		await store.upsertBatch([
+			{
+				term: "Vector",
+				senseLabel: "Linear algebra",
+				quickSummary: "Ordered tuple of numbers with magnitude and direction.",
+				courseTag: "Linear Algebra",
+				source: { chatId: "chat-1", messageId: "m1" },
+			},
+			{
+				term: "Vector",
+				senseLabel: "Ecology",
+				aliases: ["Disease vector"],
+				quickSummary: "Organism transmitting a pathogen between hosts.",
+				courseTag: "Ecology",
+				muted: true,
+				source: { chatId: "chat-2", messageId: "m1" },
+			},
+			{
+				term: "UnmentionedTerm",
+				senseLabel: "Physics",
+				quickSummary: "Should appear without summary preview when only in P4.",
+				courseTag: "Physics",
+			},
+		]);
+
+		const session: ChatRecord = {
+			id: "chat-3",
+			title: "New Session",
+			createdAt: "2026-08-01T10:00:00.000Z",
+			updatedAt: "2026-08-01T10:00:00.000Z",
+			messages: [{ id: "m0", role: "user", content: "Discuss Vector transmission today." }],
+		};
+
+		const ctx = buildExistingGlossaryContext(store, session, "Discuss Vector transmission today.");
+		assert.ok(ctx.length <= MAX_EXISTING_CONTEXT_CHARS);
+		// MK-8: BOTH colliding senses (including muted Ecology) must appear in P1 WITH [senseLabel] AND summary snippet
+		assert.ok(
+			ctx.includes("- Vector [Linear algebra] \u2014 Ordered tuple of numbers"),
+			`MK-8: P1 must include [senseLabel] + summary preview for first sense, got:\n${ctx}`,
+		);
+		assert.ok(
+			ctx.includes("- Vector [Ecology] (aliases: Disease vector) \u2014 Organism transmitting"),
+			`MK-8: P1 must include ALL colliding senses (incl. muted) with [senseLabel] + summary, got:\n${ctx}`,
+		);
+		// Non-P1 entry omits summary preview to stay compact
+		assert.ok(ctx.includes("- UnmentionedTerm [Physics]"));
+		assert.equal(ctx.includes("Should appear without summary preview"), false);
+
+		// Prompts: background modes include polysemy + alias-hygiene; selection stays exempt
+		for (const mode of ["preseed", "delta"] as const) {
+			const prompt = buildSystemPrompt(mode, 12);
+			assert.match(prompt, /POLYSEMY \/ HOMONYMS/);
+			assert.match(prompt, /senseLabel/);
+			assert.match(prompt, /ALIAS HYGIENE/);
+		}
+		const selPrompt = buildSystemPrompt("selection", 1);
+		assert.equal(selPrompt.includes("POLYSEMY / HOMONYMS"), false);
+		assert.equal(selPrompt.includes("ALIAS HYGIENE"), false);
+
+		// Parser extracts and clamps senseLabel <= MAX_SENSE_LABEL_LEN
+		const overlongLabel = "A".repeat(MAX_SENSE_LABEL_LEN + 20);
+		const parsed = parseExtractedEntriesJson(
+			JSON.stringify({
+				entries: [
+					{
+						term: "Kernel",
+						senseLabel: overlongLabel,
+						kind: "concept",
+						quickSummary: "Subspace mapped to zero by a linear map.",
+					},
+				],
+			}),
+			5,
+		);
+		assert.ok(parsed && parsed.length === 1);
+		assert.ok(parsed![0]!.senseLabel && parsed![0]!.senseLabel!.length <= MAX_SENSE_LABEL_LEN);
 	});
 });

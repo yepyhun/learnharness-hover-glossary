@@ -13,6 +13,7 @@ import {
 	DEFAULT_GLOSSARY_LABELS,
 	MOST_LOOKED_UP_THRESHOLD,
 	formatGlossaryLabel,
+	formatSensePillLabel,
 	type GlossaryIndexItem,
 	type GlossaryUiLabels,
 } from "./types.ts";
@@ -28,6 +29,11 @@ const TRIGGER_GAP_PX = 6;
 export interface TooltipControllerDeps {
 	getEntry(slug: string): GlossaryIndexItem | undefined;
 	onMute(slug: string): void | Promise<void>;
+	onOpenDetail?: (
+		slug: string,
+		candidateSlugs: string[],
+		trigger: PluginInlineDecoratorEvent,
+	) => void;
 	onAskInSideChat?: (slug: string, trigger: PluginInlineDecoratorEvent) => void;
 	canAskInSideChat?: () => boolean;
 	getLabels?: () => Readonly<GlossaryUiLabels>;
@@ -54,6 +60,7 @@ export class GlossaryTooltipController {
 
 	private portalEl: HTMLDivElement | null = null;
 	private activeSlug: string | null = null;
+	private activeCandidateSlugs: string[] = [];
 	private activeTrigger: PluginInlineDecoratorEvent | null = null;
 	private pointerInsideTooltip = false;
 	private docListenersAttached = false;
@@ -106,37 +113,64 @@ export class GlossaryTooltipController {
 		return this.activeSlug;
 	}
 
-	handleEnter(info: PluginInlineDecoratorEvent): void {
+	private filterActiveCandidates(rawCandidates: readonly string[]): string[] {
+		const out: string[] = [];
+		const seen = new Set<string>();
+		for (const slug of rawCandidates) {
+			if (!slug || seen.has(slug)) continue;
+			const entry = this.deps.getEntry(slug);
+			if (entry && !entry.muted) {
+				seen.add(slug);
+				out.push(slug);
+			}
+		}
+		return out;
+	}
+
+	handleEnter(info: PluginInlineDecoratorEvent, candidateSlugs?: readonly string[]): void {
 		if (this.disposed) return;
 		const isKeyboardFocus = info.inputType === "keyboard";
 		if (!isKeyboardFocus && (info.inputType === "touch" || !this.isFinePointer())) {
 			return;
 		}
 
-		const entry = this.deps.getEntry(info.key);
-		if (!entry || entry.muted) return;
+		const rawCandidates = candidateSlugs && candidateSlugs.length > 0 ? candidateSlugs : [info.key];
+		const activeCandidates = this.filterActiveCandidates(rawCandidates);
+		if (activeCandidates.length === 0) return;
 
 		this.clearTimer("close");
 		this.clearTimer("exit");
 
-		// If already open on the exact same element & slug, keep it open
-		if (this.isOpen && this.activeSlug === info.key && this.activeTrigger?.element === info.element) {
+		// Same-element re-entry: preserve user's currently selected sense (never snap back to Sense 1)
+		if (
+			this.isOpen &&
+			this.activeTrigger?.element === info.element &&
+			this.activeSlug &&
+			activeCandidates.includes(this.activeSlug)
+		) {
+			this.activeCandidateSlugs = activeCandidates;
 			return;
 		}
+
+		const primarySlug = activeCandidates[0]!;
+		const entry = this.deps.getEntry(primarySlug);
+		if (!entry || entry.muted) return;
 
 		this.clearTimer("open");
 		const warm = this.isOpen || this.now() - this.lastClosedAt <= TOOLTIP_WARM_WINDOW_MS;
 		const delay = warm || isKeyboardFocus ? 0 : TOOLTIP_COLD_DELAY_MS;
 
 		if (delay === 0) {
-			this.show(entry, info, warm);
+			this.show(entry, info, warm, activeCandidates);
 		} else {
 			this.openTimer = setTimeout(() => {
 				this.openTimer = null;
 				if (this.disposed) return;
-				const latest = this.deps.getEntry(info.key);
+				const latestCandidates = this.filterActiveCandidates(rawCandidates);
+				if (latestCandidates.length === 0) return;
+				const latest = this.deps.getEntry(latestCandidates[0]!);
 				if (!latest || latest.muted) return;
-				this.show(latest, info, false);
+				this.show(latest, info, false, latestCandidates);
 			}, delay);
 		}
 	}
@@ -166,6 +200,7 @@ export class GlossaryTooltipController {
 		}
 		this.detachDocListeners();
 		this.activeSlug = null;
+		this.activeCandidateSlugs = [];
 		this.activeTrigger = null;
 	}
 
@@ -214,19 +249,59 @@ export class GlossaryTooltipController {
 			}
 			this.detachDocListeners();
 			this.activeSlug = null;
+			this.activeCandidateSlugs = [];
 			this.activeTrigger = null;
 		}, TOOLTIP_EXIT_MS);
+	}
+
+	private startLookupTimer(targetSlug: string): void {
+		this.clearTimer("lookup");
+		// Sustained hover >= 800ms -> silent lookup tracking (never remounts prose!)
+		this.lookupTimer = setTimeout(() => {
+			this.lookupTimer = null;
+			if (this.disposed || this.activeSlug !== targetSlug || !this.isOpen) return;
+			this.deps.onSustainedHover(targetSlug);
+		}, TOOLTIP_LOOKUP_DWELL_MS);
+	}
+
+	private switchSenseInPlace(targetSlug: string): void {
+		if (this.disposed || !this.portalEl || !this.activeTrigger) return;
+		const targetEntry = this.deps.getEntry(targetSlug);
+		if (!targetEntry || targetEntry.muted) return;
+
+		const el = this.portalEl;
+		const doc = el.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+		const hadFocusInside = Boolean(doc?.activeElement && el.contains(doc.activeElement));
+
+		this.activeSlug = targetEntry.slug;
+		el.setAttribute("data-slug", targetEntry.slug);
+		this.startLookupTimer(targetEntry.slug);
+		this.renderContent(el, targetEntry, this.activeTrigger);
+		this.positionTooltip(el, this.activeTrigger.element);
+
+		if (hadFocusInside) {
+			const pills = el.querySelectorAll(".cg-sense-pill");
+			for (let i = 0; i < pills.length; i++) {
+				const btn = pills[i] as HTMLButtonElement;
+				if (btn.getAttribute("data-slug") === targetEntry.slug) {
+					btn.focus?.();
+					break;
+				}
+			}
+		}
 	}
 
 	private show(
 		entry: GlossaryIndexItem,
 		trigger: PluginInlineDecoratorEvent,
 		instant: boolean,
+		candidateSlugs: string[],
 	): void {
 		if (typeof document === "undefined" || !document.body) return;
 
 		this.clearTimer("lookup");
 		this.activeSlug = entry.slug;
+		this.activeCandidateSlugs = [...candidateSlugs];
 		this.activeTrigger = trigger;
 
 		if (!this.portalEl) {
@@ -271,13 +346,7 @@ export class GlossaryTooltipController {
 		this.positionTooltip(el, trigger.element);
 		el.setAttribute("data-state", "open");
 
-		// Sustained hover >= 800ms -> silent lookup tracking (never remounts prose!)
-		const targetSlug = entry.slug;
-		this.lookupTimer = setTimeout(() => {
-			this.lookupTimer = null;
-			if (this.disposed || this.activeSlug !== targetSlug || !this.isOpen) return;
-			this.deps.onSustainedHover(targetSlug);
-		}, TOOLTIP_LOOKUP_DWELL_MS);
+		this.startLookupTimer(entry.slug);
 	}
 
 	private renderContent(
@@ -293,15 +362,98 @@ export class GlossaryTooltipController {
 
 		const title = document.createElement("h4");
 		title.className = "cg-tooltip-title";
-		title.textContent = entry.term;
+		if (this.deps.onOpenDetail) {
+			const titleBtn = document.createElement("button");
+			titleBtn.type = "button";
+			titleBtn.className = "cg-tooltip-title-btn";
+			titleBtn.textContent = entry.term;
+			titleBtn.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				const slugToOpen = this.activeSlug ?? entry.slug;
+				const candidates = [...this.activeCandidateSlugs];
+				this.closeImmediate();
+				this.deps.onOpenDetail?.(slugToOpen, candidates, trigger);
+			});
+			title.appendChild(titleBtn);
+		} else {
+			title.textContent = entry.term;
+		}
 		header.appendChild(title);
+
+		const badges = document.createElement("div");
+		badges.className = "cg-tooltip-badges";
+
+		if (entry.senseLabel) {
+			const senseBadge = document.createElement("span");
+			senseBadge.className = "cg-badge cg-badge--sense";
+			senseBadge.textContent = entry.senseLabel;
+			badges.appendChild(senseBadge);
+		}
 
 		const kindBadge = document.createElement("span");
 		kindBadge.className = "cg-badge";
 		kindBadge.textContent = entry.kind === "process" ? labels.process : labels.concept;
-		header.appendChild(kindBadge);
+		badges.appendChild(kindBadge);
 
+		header.appendChild(badges);
 		el.appendChild(header);
+
+		// Multi-sense pill switcher when >= 2 active non-muted senses collide
+		const candidateEntries: GlossaryIndexItem[] = [];
+		for (const candSlug of this.activeCandidateSlugs) {
+			const cand = this.deps.getEntry(candSlug);
+			if (cand && !cand.muted) {
+				candidateEntries.push(cand);
+			}
+		}
+		if (candidateEntries.length > 1) {
+			const sensesRow = document.createElement("div");
+			sensesRow.className = "cg-tooltip-senses";
+			sensesRow.setAttribute("data-testid", "tooltip-sense-switcher");
+			sensesRow.setAttribute("role", "tablist");
+			sensesRow.setAttribute("aria-label", labels.otherMeanings);
+
+			const primaryTerm = candidateEntries[0]!.term;
+			const maxVisible = 4;
+			const visible = candidateEntries.slice(0, maxVisible);
+			for (let idx = 0; idx < visible.length; idx++) {
+				const cand = visible[idx]!;
+				const isSelected = cand.slug === entry.slug;
+				const pill = document.createElement("button");
+				pill.type = "button";
+				pill.className = isSelected ? "cg-sense-pill cg-sense-pill--active" : "cg-sense-pill";
+				pill.setAttribute("role", "tab");
+				pill.setAttribute("data-slug", cand.slug);
+				pill.setAttribute("aria-selected", String(isSelected));
+				pill.textContent = formatSensePillLabel(cand, primaryTerm, idx);
+				pill.addEventListener("click", (ev) => {
+					ev.stopPropagation();
+					if (cand.slug !== this.activeSlug) {
+						this.switchSenseInPlace(cand.slug);
+					}
+				});
+				sensesRow.appendChild(pill);
+			}
+
+			if (candidateEntries.length > maxVisible) {
+				const overflowCount = candidateEntries.length - maxVisible;
+				const moreBtn = document.createElement("button");
+				moreBtn.type = "button";
+				moreBtn.className = "cg-sense-pill cg-sense-pill--more";
+				moreBtn.setAttribute("data-action", "more-senses");
+				moreBtn.textContent = `+${overflowCount}`;
+				moreBtn.addEventListener("click", (ev) => {
+					ev.stopPropagation();
+					const slugToOpen = this.activeSlug ?? entry.slug;
+					const candidates = [...this.activeCandidateSlugs];
+					this.closeImmediate();
+					this.deps.onOpenDetail?.(slugToOpen, candidates, trigger);
+				});
+				sensesRow.appendChild(moreBtn);
+			}
+
+			el.appendChild(sensesRow);
+		}
 
 		const summary = document.createElement("p");
 		summary.className = "cg-tooltip-summary";
@@ -332,8 +484,9 @@ export class GlossaryTooltipController {
 			askBtn.textContent = labels.askAboutIt;
 			askBtn.addEventListener("click", (ev) => {
 				ev.stopPropagation();
+				const slugToAsk = this.activeSlug ?? entry.slug;
 				this.closeImmediate();
-				this.deps.onAskInSideChat?.(entry.slug, trigger);
+				this.deps.onAskInSideChat?.(slugToAsk, trigger);
 			});
 			actions.appendChild(askBtn);
 		}
@@ -345,8 +498,9 @@ export class GlossaryTooltipController {
 		muteBtn.textContent = labels.mute;
 		muteBtn.addEventListener("click", (ev) => {
 			ev.stopPropagation();
+			const slugToMute = this.activeSlug ?? entry.slug;
 			this.closeImmediate();
-			void this.deps.onMute(entry.slug);
+			void this.deps.onMute(slugToMute);
 		});
 		actions.appendChild(muteBtn);
 

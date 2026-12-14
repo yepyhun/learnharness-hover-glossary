@@ -6,6 +6,7 @@ import {
 	isStrictCodeTerm,
 	type MatchableEntry,
 } from "../src/matcher.ts";
+import { MAX_SLUG_LEN } from "../src/types.ts";
 
 // Note: Hungarian/Greek/German diacritics use \uXXXX escapes so runtime UTF-16
 // strings are exact multilingual STEM fixtures while source remains strict ASCII.
@@ -841,4 +842,196 @@ test("v1.2.0 D10 (W1 + W5): Unicode self-match (Cl\u207b, \u03b2\u2011blocker, r
 	const overlapHits = denseMatcher.matchText(overlapDense);
 	assert.equal(overlapHits.length, 100);
 	assert.ok(overlapHits.every((h) => h.key === "combo-ab" && overlapDense.slice(h.start, h.end) === "Mitokondrium ATP"));
+});
+
+test("v1.3.0 P-1 (MK-6): zero lost senses & constructor order-independence across N=2..5 colliding senses", () => {
+	const baseEntries: MatchableEntry[] = [
+		{ slug: "vec-la", term: "Vector", courseTags: ["Linear Algebra"], chatIds: ["chat-la"], updatedAt: "2026-07-01T10:00:00.000Z" },
+		{ slug: "vec-eco", term: "Vector", courseTags: ["Ecology"], chatIds: ["chat-eco"], updatedAt: "2026-07-02T10:00:00.000Z" },
+		{ slug: "vec-cs", term: "Dynamic Array", aliases: ["Vector"], courseTags: ["Data Structures"], chatIds: ["chat-cs"], updatedAt: "2026-07-03T10:00:00.000Z" },
+		{ slug: "vec-phys", term: "Vector", courseTags: ["Physics"], chatIds: ["chat-phys"], updatedAt: "2026-07-04T10:00:00.000Z" },
+		{ slug: "vec-bio", term: "Cloning Vector", aliases: ["Vector"], courseTags: ["Genetics"], chatIds: ["chat-bio"], updatedAt: "2026-07-05T10:00:00.000Z" },
+	];
+
+	const contexts = [
+		undefined,
+		{ chatId: "chat-la" },
+		{ chatId: "chat-cs" },
+		{ courseTags: ["Physics"] },
+		{ chatId: "chat-unseen", courseTags: ["Ecology"] },
+	];
+
+	for (let n = 2; n <= 5; n++) {
+		const slice = baseEntries.slice(0, n);
+		const permutations = [
+			slice,
+			[...slice].reverse(),
+			[...slice.slice(1), slice[0]!],
+		];
+		for (const ctx of contexts) {
+			const expected = createGlossaryMatcher(permutations[0]!).matchTextDetailed("Inspect the Vector carefully.", ctx)[0]!;
+			assert.equal(expected.candidateSlugs.length, n, `MK-6: N=${n} must retain all ${n} colliding senses`);
+			for (const perm of permutations.slice(1)) {
+				const actual = createGlossaryMatcher(perm).matchTextDetailed("Inspect the Vector carefully.", ctx)[0]!;
+				assert.deepEqual(actual.candidateSlugs, expected.candidateSlugs, "ranking must be strictly order-independent");
+			}
+		}
+	}
+
+	// Mixed strict + folded collision on exact same span ("ATP" strict vs "atp" folded)
+	const mixed = createGlossaryMatcher([
+		{ slug: "atp-strict", term: "ATP", strictCase: true, chatIds: ["chat-1"] },
+		{ slug: "atp-alias", term: "Adenosine triphosphate", aliases: ["ATP"], chatIds: ["chat-2"] },
+	]);
+	const mixedHit = mixed.matchTextDetailed("Cells spend ATP rapidly.", { chatId: "chat-2" })[0]!;
+	assert.deepEqual(mixedHit.candidateSlugs, ["atp-alias", "atp-strict"]);
+});
+
+test("v1.3.0 P-2 (MK-7) & P-3: 6-level ranking totality, generic tag exclusion, muted-fallback guard & inflected span resolution", () => {
+	// Level 1: chatId beats courseTags & isCanonical (when competing entry is scoped to another chat)
+	const m1 = createGlossaryMatcher([
+		{ slug: "echo-canon", term: "Echo", courseTags: ["Acoustics"], chatIds: ["chat-1"], updatedAt: "2026-07-10T00:00:00.000Z" },
+		{ slug: "reflection-alias", term: "Reflection", aliases: ["Echo"], courseTags: ["Optics"], chatIds: ["chat-2"], updatedAt: "2026-07-01T00:00:00.000Z" },
+	]);
+	assert.deepEqual(
+		m1.matchTextDetailed("Observe the Echo.", { chatId: "chat-2", courseTags: ["Acoustics"] })[0]!.candidateSlugs,
+		["reflection-alias", "echo-canon"],
+		"MK-7: active chatId must beat other-chat canonical & courseTag",
+	);
+	assert.deepEqual(
+		m1.matchTextDetailed("Observe the Echo.", { chatId: "chat-3" })[0]!.candidateSlugs,
+		["echo-canon", "reflection-alias"],
+		"in unseen chat, canonical beats alias",
+	);
+
+	// Regression (BLOCKER-1): when activeChatId has 0 hits, unscoped global canonical (chatIds: []) MUST NOT hijack courseTags/recency!
+	const mUnseenChat = createGlossaryMatcher([
+		{
+			slug: "vector-la",
+			term: "Vector",
+			courseTags: ["Linear Algebra"],
+			chatIds: [],
+			updatedAt: "2026-07-01T00:00:00.000Z",
+		},
+		{
+			slug: "vector-eco",
+			term: "Vector",
+			courseTags: ["Ecology"],
+			chatIds: ["chat-eco-1"],
+			updatedAt: "2026-07-10T00:00:00.000Z",
+		},
+	]);
+	assert.deepEqual(
+		mUnseenChat.matchTextDetailed("Track the Vector.", { chatId: "chat-eco-2", courseTags: ["Ecology"] })[0]!.candidateSlugs,
+		["vector-eco", "vector-la"],
+		"unscoped entry must not outrank matching courseTag/newer sense when activeChatId has 0 hits",
+	);
+	assert.deepEqual(
+		mUnseenChat.matchTextDetailed("Track the Vector.", { chatId: "chat-eco-2" })[0]!.candidateSlugs,
+		["vector-eco", "vector-la"],
+		"unscoped older entry must not outrank newer entry via Tier 1 when activeChatId has 0 hits",
+	);
+	// Meanwhile, when activeChatId DOES have a hit, global-canonical anti-hijack still protects unscoped canonical from active-chat alias
+	const mGlobalProtect = createGlossaryMatcher([
+		{ slug: "anaphase-a", term: "Anaphase A", chatIds: [] },
+		{ slug: "anaphase", term: "Anaphase", aliases: ["Anaphase A"], chatIds: ["chat-bio"] },
+	]);
+	assert.deepEqual(
+		mGlobalProtect.matchTextDetailed("Enter Anaphase A.", { chatId: "chat-bio" })[0]!.candidateSlugs,
+		["anaphase-a", "anaphase"],
+		"global-canonical anti-hijack still holds when activeChatId has an alias hit",
+	);
+
+	// Level 2: non-generic courseTags beats canonical/updatedAt; generic "General"/"Knowledge Graph" NEVER trigger Tier 2
+	const m2 = createGlossaryMatcher([
+		{ slug: "a-generic", term: "Kernel", courseTags: ["General", "Knowledge Graph"], updatedAt: "2026-07-10T00:00:00.000Z" },
+		{ slug: "b-os", term: "OS Core", aliases: ["Kernel"], courseTags: ["Operating Systems"], updatedAt: "2026-07-01T00:00:00.000Z" },
+	]);
+	assert.equal(
+		m2.matchText("The Kernel runs.", { courseTags: ["Operating Systems"] })[0]!.key,
+		"b-os",
+		"non-generic courseTag beats canonical",
+	);
+	assert.equal(
+		m2.matchText("The Kernel runs.", { courseTags: ["General", "Knowledge Graph"] })[0]!.key,
+		"a-generic",
+		"generic courseTags must never boost Tier 2",
+	);
+
+	// Level 4/5/6: isStrict > updatedAt DESC > slug ASC
+	const m3 = createGlossaryMatcher([
+		{ slug: "a-folded", term: "Matrix", updatedAt: "2026-07-10T00:00:00.000Z" },
+		{ slug: "z-strict", term: "Matrix", strictCase: true, updatedAt: "2026-07-01T00:00:00.000Z" },
+	]);
+	assert.deepEqual(m3.matchTextDetailed("Invert Matrix now.")[0]!.candidateSlugs, ["z-strict", "a-folded"]);
+
+	const m4 = createGlossaryMatcher([
+		{ slug: "b-newer", term: "Vector", updatedAt: "2026-07-05T00:00:00.000Z" },
+		{ slug: "a-older", term: "Vector", updatedAt: "2026-07-01T00:00:00.000Z" },
+	]);
+	assert.deepEqual(m4.matchTextDetailed("Scale Vector.")[0]!.candidateSlugs, ["b-newer", "a-older"]);
+
+	const m5 = createGlossaryMatcher([
+		{ slug: "b-tie", term: "Vector" },
+		{ slug: "a-tie", term: "Vector" },
+	]);
+	assert.deepEqual(m5.matchTextDetailed("Scale Vector.")[0]!.candidateSlugs, ["a-tie", "b-tie"]);
+
+	// P-3: Inflected span resolution + muted-fallback guard in BOTH branches of resolveCandidatesForSpan
+	const mInflect = createGlossaryMatcher([
+		{ slug: "vec-la", term: "Vector", chatIds: ["chat-la"] },
+		{ slug: "vec-eco", term: "Vector", chatIds: ["chat-eco"] },
+		{ slug: "vec-muted", term: "Vector", chatIds: ["chat-eco"], muted: true },
+	]);
+	assert.deepEqual(
+		mInflect.resolveCandidatesForSpan("vectors", "vec-la", { chatId: "chat-eco" }),
+		["vec-eco", "vec-la"],
+		"P-3: inflected span must rank all active senses for live chatId",
+	);
+	assert.deepEqual(
+		mInflect.resolveCandidatesForSpan("vectors", "vec-muted", { chatId: "chat-eco" }),
+		["vec-eco", "vec-la"],
+		"muted fallbackKey must never leak on full-span hit branch",
+	);
+	assert.deepEqual(
+		mInflect.resolveCandidatesForSpan("unmatched-text", "vec-muted", { chatId: "chat-eco" }),
+		[],
+		"muted fallbackKey must never leak on fallback branch",
+	);
+});
+
+test("v1.3.0 P-4: O(N) perf budget (< 5ms on 8,000+ chars with 100 colliding terms) & host key invariants", () => {
+	const entries: MatchableEntry[] = [];
+	for (let i = 0; i < 50; i++) {
+		const word = `Concept${String(i).padStart(2, "0")}`;
+		entries.push({ slug: `c-${i}-a`, term: word, chatIds: ["chat-1"], courseTags: ["Course A"] });
+		entries.push({ slug: `c-${i}-b`, term: word, chatIds: ["chat-2"], courseTags: ["Course B"] });
+	}
+	const matcher = createGlossaryMatcher(entries);
+	const sentence = entries
+		.filter((_, idx) => idx % 2 === 0)
+		.map((e) => `${e.term} interacts cleanly with standard academic prose.`)
+		.join(" ");
+	const longText = sentence.repeat(3);
+	assert.ok(longText.length >= 8000);
+
+	// Warmup
+	const detailed = matcher.matchTextDetailed(longText, { chatId: "chat-2" });
+	assert.equal(detailed.length, 150);
+	for (let i = 0; i < detailed.length; i++) {
+		const d = detailed[i]!;
+		assert.ok(d.key.length > 0 && d.key.length <= MAX_SLUG_LEN && d.key.length <= 256);
+		assert.equal(d.key.includes("\0"), false);
+		assert.equal(d.candidateSlugs.length, 2);
+		assert.equal(d.key.endsWith("-b"), true);
+		if (i > 0) assert.ok(detailed[i - 1]!.end <= d.start);
+	}
+
+	const runs = 5;
+	const t0 = performance.now();
+	for (let r = 0; r < runs; r++) {
+		matcher.matchTextDetailed(longText, { chatId: "chat-2" });
+	}
+	const avgMs = (performance.now() - t0) / runs;
+	assert.ok(avgMs < 5, `P-4: expected < 5ms/run on 8,000+ chars, got ${avgMs.toFixed(2)}ms`);
 });

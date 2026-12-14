@@ -1933,3 +1933,507 @@ test("v1.2.0 D8-backend + B5 E2E: throwing registerTools rolls back handlers, an
 		});
 	});
 });
+
+test("v1.3.0 E2E-1: Full Polysemy Lifecycle (Extractor -> Store -> Matcher -> Tooltip Pill Switch -> Drawer -> Mute -> Reload)", async () => {
+	await withTempDir(async (dataDir) => {
+		await withDom(async () => {
+			let clock = Date.parse("2026-10-01T10:00:00.000Z");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const serverEventListeners = new Set<(e: ServerEvent) => void>();
+			const pluginNotifListeners = new Set<(e: PluginNotification) => void>();
+			const seenUserMsgs: string[] = [];
+
+			const chatLa: ChatRecord = {
+				id: "chat-la",
+				title: "Linear Algebra",
+				createdAt: "2026-10-01T09:50:00.000Z",
+				updatedAt: "2026-10-01T10:00:00.000Z",
+				messages: [
+					{ id: "la-0", role: "user", content: "What is a Vector in Linear Algebra?" },
+					{
+						id: "la-1",
+						role: "assistant",
+						content: [{ type: "text", text: "A Vector is an ordered tuple of numbers with magnitude and direction." }],
+					},
+				],
+				sideChats: [],
+			};
+			const chatEco: ChatRecord = {
+				id: "chat-eco",
+				title: "Ecology",
+				createdAt: "2026-10-01T10:05:00.000Z",
+				updatedAt: "2026-10-01T10:06:00.000Z",
+				messages: [
+					{ id: "eco-0", role: "user", content: "What is a Vector in Ecology?" },
+					{
+						id: "eco-1",
+						role: "assistant",
+						content: [{ type: "text", text: "A Vector transmits a pathogen between hosts, such as a mosquito carrying malaria." }],
+					},
+				],
+				sideChats: [],
+			};
+
+			const catalog: ModelCatalogResponse = {
+				models: [
+					{
+						id: "mini-model",
+						name: "Mini",
+						provider: "openai",
+						reasoning: false,
+						input: ["text"],
+						supportedLevels: ["off"],
+						cost: null,
+						contextWindow: 64000,
+						maxTokens: 4096,
+					},
+				],
+				defaults: { model: { provider: "openai", id: "mini-model" } },
+				slots: { cheap: { model: { provider: "openai", id: "mini-model" } } },
+				providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
+			};
+
+			const makeBackendCtx = (signal: AbortSignal): PluginBackendContext => ({
+				manifest: { apiVersion: 1, id: "concept-glossary", name: "Hover Glossary", version: "1.3.0", minAppVersion: "0.8.0" },
+				directory: path.resolve("dist"),
+				dataDirectory: dataDir,
+				signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [
+						{ id: chatLa.id, title: chatLa.title, createdAt: chatLa.createdAt, updatedAt: chatLa.updatedAt },
+						{ id: chatEco.id, title: chatEco.title, createdAt: chatEco.createdAt, updatedAt: chatEco.updatedAt },
+					],
+					getSession: (id) => (id === chatLa.id ? chatLa : id === chatEco.id ? chatEco : null),
+					graph: () => ({ nodes: [] }),
+				},
+				inference: {
+					catalog: async () => catalog,
+					complete: async (req): Promise<AssistantMessage> => {
+						const userMsg = String(req.context.messages[0]!.content);
+						seenUserMsgs.push(userMsg);
+						if (userMsg.includes("Linear Algebra")) {
+							return {
+								role: "assistant",
+								stopReason: "stop",
+								content: [
+									{
+										type: "text",
+										text: JSON.stringify({
+											entries: [
+												{
+													term: "Vector",
+													senseLabel: "Linear algebra",
+													kind: "concept",
+													quickSummary: "Ordered tuple of numbers with magnitude and direction.",
+													detail: "Lives in a vector space closed under addition and scalar multiplication.",
+													courseTag: "Linear Algebra",
+												},
+											],
+										}),
+									},
+								],
+							};
+						}
+						return {
+							role: "assistant",
+							stopReason: "stop",
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({
+										entries: [
+											{
+												term: "Vector",
+												senseLabel: "Ecology",
+												kind: "process",
+												aliases: ["Disease vector"],
+												quickSummary: "Organism transmitting a pathogen between hosts.",
+												processSteps: ["Acquire pathogen", "Transmit to host"],
+												detail: "Mosquitoes transmit malaria parasites between vertebrate hosts.",
+												courseTag: "Ecology",
+											},
+										],
+									}),
+								},
+							],
+						};
+					},
+				},
+				handle: (op, fn) => {
+					rpcHandlers.set(op, fn);
+					return () => rpcHandlers.delete(op);
+				},
+				registerTools: () => () => undefined,
+				registerInstructions: () => () => undefined,
+				events: {
+					on: (l) => {
+						serverEventListeners.add(l);
+						return () => serverEventListeners.delete(l);
+					},
+					emit: (topic, data) => {
+						assertValidHostNotificationTopic(topic);
+						for (const l of pluginNotifListeners) l({ pluginId: "concept-glossary", topic, data });
+					},
+				},
+			});
+
+			const callRpc = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+				const h = rpcHandlers.get(op);
+				if (!h) throw new Error(`Missing RPC handler: ${op}`);
+				return (await h(input)) as T;
+			};
+
+			const ac1 = new AbortController();
+			const disposeBackend1 = await activateBackend(makeBackendCtx(ac1.signal), {
+				debounceMs: 10,
+				now: () => clock,
+			});
+
+			// 1. Extract Chat 1 (Linear Algebra)
+			for (const l of serverEventListeners) l({ type: "turn-settled", chatId: "chat-la" });
+			await new Promise((r) => setTimeout(r, 70));
+
+			// 2. Extract Chat 2 (Ecology)
+			clock += 60_000;
+			for (const l of serverEventListeners) l({ type: "turn-settled", chatId: "chat-eco" });
+			await new Promise((r) => setTimeout(r, 70));
+
+			// 3. Assert Chat 2's LLM saw enriched <existing_glossary> with [Linear algebra] + summary
+			const ecoPrompt = seenUserMsgs.find((m) => m.includes("Ecology"))!;
+			assert.ok(ecoPrompt, "Ecology LLM call must have executed");
+			assert.ok(
+				ecoPrompt.includes("Vector [Linear algebra] \u2014 Ordered tuple"),
+				`Chat 2 <existing_glossary> must include [Linear algebra] + summary, got:\n${ecoPrompt}`,
+			);
+
+			// 4. Assert 2 separate entries, ZERO Frankenstein merge
+			const idxRes = await callRpc<{ entries: Array<{ slug: string; senseLabel?: string; kind: string }> }>("glossary.index");
+			assert.equal(idxRes.entries.length, 2);
+			const laMeta = idxRes.entries.find((e) => e.senseLabel === "Linear algebra")!;
+			const ecoMeta = idxRes.entries.find((e) => e.senseLabel === "Ecology")!;
+			assert.ok(laMeta && ecoMeta && laMeta.slug !== ecoMeta.slug);
+			const laEntry = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: laMeta.slug })).entry;
+			const ecoEntry = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: ecoMeta.slug })).entry;
+			assert.equal(laEntry.kind, "concept");
+			assert.equal(laEntry.processSteps, undefined);
+			assert.equal(ecoEntry.kind, "process");
+			assert.deepEqual(ecoEntry.processSteps, ["Acquire pathogen", "Transmit to host"]);
+
+			// 5. Mount frontend at /chat/chat-eco -> decorate -> hover shows Ecology FIRST + 2-pill switcher
+			let currentPathname = "/chat/chat-eco";
+			const decorators: PluginInlineDecorator[] = [];
+			let surfaceContainer: HTMLElement | null = null as HTMLElement | null;
+			let surfaceCleanup: (() => void) | undefined;
+
+			const frontendCtx: PluginFrontendContext = {
+				manifest: { apiVersion: 1, id: "concept-glossary", name: "Hover Glossary", version: "1.3.0", minAppVersion: "0.8.0" },
+				signal: new AbortController().signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerInlineDecorator: (d) => {
+					decorators.push(d);
+					return () => undefined;
+				},
+				refreshInlineDecorators: () => undefined,
+				registerSelectionAction: () => () => undefined,
+				ui: {
+					mountMarkdown: (el, p) => {
+						el.textContent = p.text;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					openSurface: (props) => {
+						surfaceContainer?.remove();
+						const hostEl = document.createElement("div");
+						surfaceContainer = hostEl;
+						document.body.appendChild(hostEl);
+						const sac = new AbortController();
+						const rawCleanup = typeof props.content === "function" ? props.content(hostEl, sac.signal) : undefined;
+						surfaceCleanup = typeof rawCleanup === "function" ? rawCleanup : undefined;
+						return {
+							update: () => undefined,
+							dispose: () => {
+								sac.abort();
+								surfaceCleanup?.();
+								hostEl.remove();
+								surfaceContainer = null;
+							},
+						};
+					},
+				},
+				call: callRpc,
+				onNotification: (l) => {
+					pluginNotifListeners.add(l);
+					return () => pluginNotifListeners.delete(l);
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => currentPathname,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+					openSideChat: () => true,
+				},
+			};
+
+			const disposeFrontend = await activateFrontend(frontendCtx, { now: () => clock, isFinePointer: () => true });
+			const dec = decorators[0]!;
+			const spans = dec.match("A Vector spreads malaria.", { scope: "teaching:settled" });
+			assert.equal(spans.length, 1);
+			assert.equal(spans[0]!.key, ecoMeta.slug, "in /chat/chat-eco, Ecology sense must win");
+
+			const spanEl = document.createElement("span");
+			spanEl.textContent = "Vector";
+			document.body.appendChild(spanEl);
+			dec.onEnter?.({
+				element: spanEl,
+				key: spans[0]!.key,
+				matchedText: "Vector",
+				scope: "teaching:settled",
+				inputType: "keyboard",
+			});
+
+			const tipEl = document.body.querySelector(".cg-tooltip") as HTMLElement;
+			assert.ok(tipEl);
+			assert.equal(tipEl.getAttribute("data-slug"), ecoMeta.slug);
+			const tipSwitcher = tipEl.querySelector('[data-testid="tooltip-sense-switcher"]')!;
+			assert.ok(tipSwitcher);
+			assert.equal(tipSwitcher.querySelectorAll(".cg-sense-pill").length, 2);
+
+			// 6. Switch pill to Linear algebra -> dwell >= 800ms -> records lookupCount === 1 ONLY on Linear algebra
+			const laPill = tipSwitcher.querySelector(`.cg-sense-pill[data-slug="${laMeta.slug}"]`) as HTMLButtonElement;
+			laPill.click();
+			assert.equal(tipEl.getAttribute("data-slug"), laMeta.slug);
+			await new Promise((r) => setTimeout(r, 900));
+
+			const laAfterDwell = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: laMeta.slug })).entry;
+			const ecoAfterDwell = (await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: ecoMeta.slug })).entry;
+			assert.equal(laAfterDwell.lookupCount, 1, "switched Linear algebra sense must record lookupCount === 1");
+			assert.equal(ecoAfterDwell.lookupCount, 0, "abandoned Ecology sense must keep lookupCount === 0");
+
+			// 7. Click tooltip title -> opens Detail Surface on Linear algebra with surface switcher -> switch to Ecology
+			(tipEl.querySelector(".cg-tooltip-title-btn") as HTMLButtonElement).click();
+			await new Promise((r) => setTimeout(r, 25));
+			const openedSurface = surfaceContainer as HTMLElement | null;
+			assert.ok(openedSurface);
+			const surfaceSwitcher = openedSurface.querySelector('[data-testid="surface-sense-switcher"]')!;
+			assert.ok(surfaceSwitcher);
+			assert.equal(openedSurface.querySelector(".cg-badge--sense")?.textContent, "Linear algebra");
+
+			(surfaceSwitcher.querySelector(`.cg-sense-pill[data-slug="${ecoMeta.slug}"]`) as HTMLButtonElement).click();
+			await new Promise((r) => setTimeout(r, 25));
+			assert.equal(openedSurface.querySelector(".cg-badge--sense")?.textContent, "Ecology");
+			assert.ok(openedSurface.querySelector('[data-section="process-steps"]'), "switched Ecology sense must display processSteps");
+
+			// 8. Mute Ecology sense -> reload backend from disk -> Vector STILL underlines showing ONLY Linear algebra with NO switcher!
+			await callRpc("glossary.mute", { slug: ecoMeta.slug, muted: true });
+			disposeBackend1();
+			rpcHandlers.clear();
+			serverEventListeners.clear();
+
+			const ac2 = new AbortController();
+			const disposeBackend2 = await activateBackend(makeBackendCtx(ac2.signal), {
+				debounceMs: 10,
+				now: () => clock,
+			});
+			// Notify frontend to resync against reloaded backend
+			for (const l of pluginNotifListeners) {
+				l({ pluginId: "concept-glossary", topic: "glossary.updated", data: { revision: 1, count: 2 } });
+			}
+			await new Promise((r) => setTimeout(r, 30));
+
+			const postMuteSpans = dec.match("A Vector spreads malaria.", { scope: "teaching:settled" });
+			assert.equal(postMuteSpans.length, 1);
+			assert.equal(postMuteSpans[0]!.key, laMeta.slug);
+
+			dec.onEnter?.({
+				element: spanEl,
+				key: postMuteSpans[0]!.key,
+				matchedText: "Vector",
+				scope: "teaching:settled",
+				inputType: "keyboard",
+			});
+			const postMuteTip = document.body.querySelector(".cg-tooltip") as HTMLElement;
+			assert.equal(postMuteTip.getAttribute("data-slug"), laMeta.slug);
+			assert.equal(postMuteTip.querySelector('[data-testid="tooltip-sense-switcher"]'), null, "single remaining active sense must not render switcher");
+
+			currentPathname = "/chat/chat-la";
+			disposeFrontend();
+			disposeBackend2();
+		});
+	});
+});
+
+test("v1.3.0 E2E-2 & E2E-3: Canonical vs Alias collision across chats & agent glossary_mute disambiguation", async () => {
+	await withTempDir(async (dataDir) => {
+		await withDom(async () => {
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const registeredTools: PluginTools[] = [];
+
+			const ac = new AbortController();
+			const disposeBackend = await activateBackend({
+				manifest: { apiVersion: 1, id: "concept-glossary", name: "Hover Glossary", version: "1.3.0", minAppVersion: "0.8.0" },
+				directory: path.resolve("dist"),
+				dataDirectory: dataDir,
+				signal: ac.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [],
+					getSession: () => null,
+					graph: () => ({ nodes: [] }),
+				},
+				inference: {
+					catalog: async () => ({
+						models: [],
+						defaults: { model: { provider: "openai", id: "none" } },
+						slots: {},
+						providers: [],
+					}),
+					complete: async () => {
+						throw new Error("offline");
+					},
+				},
+				handle: (op, fn) => {
+					rpcHandlers.set(op, fn);
+					return () => rpcHandlers.delete(op);
+				},
+				registerTools: (reg) => {
+					registeredTools.push(reg);
+					return () => undefined;
+				},
+				registerInstructions: () => () => undefined,
+				events: {
+					on: () => () => undefined,
+					emit: (topic) => assertValidHostNotificationTopic(topic),
+				},
+			});
+
+			const callRpc = async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+				const h = rpcHandlers.get(op);
+				if (!h) throw new Error(`Missing RPC handler: ${op}`);
+				return (await h(input)) as T;
+			};
+
+			// E2E-2 setup: Entry A canonical Echo (chat-1), Entry B Reflection with alias Echo (chat-2)
+			const echoRes = await callRpc<{ entry: GlossaryEntry }>("glossary.upsert", {
+				term: "Echo",
+				senseLabel: "Acoustics",
+				quickSummary: "Delayed repetition of sound caused by wave reflection.",
+				source: { chatId: "chat-1", messageId: "m1" },
+				summaryOrigin: "llm",
+			});
+			const reflRes = await callRpc<{ entry: GlossaryEntry }>("glossary.upsert", {
+				term: "Reflection",
+				senseLabel: "Optics",
+				aliases: ["Echo"],
+				quickSummary: "Change in direction of a wavefront at an interface.",
+				source: { chatId: "chat-2", messageId: "m1" },
+				summaryOrigin: "llm",
+			});
+
+			let pathname = "/chat/chat-1";
+			const decorators: PluginInlineDecorator[] = [];
+			const disposeFrontend = await activateFrontend(
+				{
+					manifest: { apiVersion: 1, id: "concept-glossary", name: "Hover Glossary", version: "1.3.0", minAppVersion: "0.8.0" },
+					signal: new AbortController().signal,
+					cleanup: () => undefined,
+					registerView: () => () => undefined,
+					registerAction: () => () => undefined,
+					placeAction: () => () => undefined,
+					refreshActions: () => undefined,
+					registerInlineDecorator: (d) => {
+						decorators.push(d);
+						return () => undefined;
+					},
+					refreshInlineDecorators: () => undefined,
+					registerSelectionAction: () => () => undefined,
+					ui: {
+						mountMarkdown: () => ({ update: () => undefined, dispose: () => undefined }),
+						openSurface: () => ({ update: () => undefined, dispose: () => undefined }),
+					},
+					call: callRpc,
+					onNotification: () => () => undefined,
+					onAppEvent: () => () => undefined,
+					onResync: () => () => undefined,
+					app: {
+						pathname: () => pathname,
+						openSession: () => undefined,
+						openHome: () => undefined,
+						openView: () => undefined,
+						openSettings: () => undefined,
+						openSideChat: () => true,
+					},
+				},
+				{ isFinePointer: () => true },
+			);
+
+			const dec = decorators[0]!;
+			const spanEl = document.createElement("span");
+			spanEl.textContent = "Echo";
+			document.body.appendChild(spanEl);
+
+			// Chat 1 -> Echo (canonical) wins, switcher shows Reflection
+			assert.equal(dec.match("Hear the Echo.", { scope: "teaching:settled" })[0]!.key, echoRes.entry.slug);
+			dec.onEnter?.({ element: spanEl, key: echoRes.entry.slug, matchedText: "Echo", scope: "teaching:settled", inputType: "keyboard" });
+			let pills = Array.from(document.body.querySelectorAll(".cg-sense-pill")).map((p) => p.textContent);
+			assert.deepEqual(pills, ["Acoustics", "Optics"]);
+
+			// Chat 2 -> Reflection (alias in active Chat 2!) wins, switcher shows Acoustics
+			pathname = "/chat/chat-2";
+			assert.equal(dec.match("Hear the Echo.", { scope: "teaching:settled" })[0]!.key, reflRes.entry.slug);
+			dec.onEnter?.({ element: spanEl, key: echoRes.entry.slug, matchedText: "Echo", scope: "teaching:settled", inputType: "keyboard" });
+			// Close and re-enter on a fresh span to verify Chat 2 primary selection
+			const spanEl2 = document.createElement("span");
+			spanEl2.textContent = "Echo";
+			document.body.appendChild(spanEl2);
+			dec.onEnter?.({ element: spanEl2, key: echoRes.entry.slug, matchedText: "Echo", scope: "teaching:settled", inputType: "keyboard" });
+			assert.equal(document.body.querySelector(".cg-tooltip")?.getAttribute("data-slug"), reflRes.entry.slug);
+			pills = Array.from(document.body.querySelectorAll(".cg-sense-pill")).map((p) => p.textContent);
+			assert.deepEqual(pills, ["Optics", "Acoustics"]);
+
+			// Chat 3 (unseen) -> canonical Echo beats alias Reflection
+			pathname = "/chat/chat-3";
+			assert.equal(dec.match("Hear the Echo.", { scope: "teaching:settled" })[0]!.key, echoRes.entry.slug);
+
+			// E2E-3: Agent tool glossary_mute disambiguation on polysemous Vector
+			const vecLa = await callRpc<{ entry: GlossaryEntry }>("glossary.upsert", {
+				term: "Vector",
+				senseLabel: "Linear algebra",
+				quickSummary: "Directed tuple in vector space.",
+				source: { chatId: "chat-1", messageId: "m2" },
+			});
+			const vecEco = await callRpc<{ entry: GlossaryEntry }>("glossary.upsert", {
+				term: "Vector",
+				senseLabel: "Ecology",
+				quickSummary: "Pathogen-transmitting organism.",
+				source: { chatId: "chat-2", messageId: "m2" },
+			});
+
+			const muteChat3 = registeredTools[0]!.create({ chatId: "chat-3", agent: "teacher" }).find((t) => t.name === "glossary_mute")!;
+			const muteChat2 = registeredTools[0]!.create({ chatId: "chat-2", agent: "teacher" }).find((t) => t.name === "glossary_mute")!;
+
+			const ambigRes = await muteChat3.execute("e2e-m1", { term: "Vector" });
+			assert.equal((ambigRes.details as { ambiguous: boolean }).ambiguous, true);
+			assert.equal((await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: vecLa.entry.slug })).entry.muted, false);
+			assert.equal((await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: vecEco.entry.slug })).entry.muted, false);
+
+			await muteChat2.execute("e2e-m2", { term: "Vector", muted: true });
+			assert.equal((await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: vecEco.entry.slug })).entry.muted, true);
+			assert.equal((await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: vecLa.entry.slug })).entry.muted, false);
+
+			await muteChat3.execute("e2e-m3", { slug: vecLa.entry.slug, muted: true });
+			assert.equal((await callRpc<{ entry: GlossaryEntry }>("glossary.get", { slug: vecLa.entry.slug })).entry.muted, true);
+
+			disposeFrontend();
+			disposeBackend();
+		});
+	});
+});

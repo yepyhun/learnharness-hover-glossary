@@ -9,7 +9,7 @@ import {
 	createGlossaryTools,
 } from "../src/tools.ts";
 import * as toolsModule from "../src/tools.ts";
-import { LOOKUP_COOLDOWN_MS, MAX_QUICK_SUMMARY_LEN } from "../src/types.ts";
+import { LOOKUP_COOLDOWN_MS, MAX_QUICK_SUMMARY_LEN, MAX_SENSE_LABEL_LEN } from "../src/types.ts";
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cg-tools-test-"));
@@ -284,5 +284,89 @@ test("Boundaries (179/180/181 + whitespace collapse) in glossary_upsert overflow
 		assert.ok(store.get("boundws181")!.quickSummary.length <= MAX_QUICK_SUMMARY_LEN);
 		assert.equal(store.get("boundws181")!.detailsByCourse.length, 1);
 		assert.equal(store.get("boundws181")!.detailsByCourse[0]!.markdown, `${"e".repeat(MAX_QUICK_SUMMARY_LEN - 1)} x`);
+	});
+});
+
+test("v1.3.0 MK-10 & BLOCKER-5: senseLabel in upsert/search and polysemy-safe chat-aware glossary_mute", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		let mutCount = 0;
+
+		const toolsChat1 = createGlossaryTools({ store, onMutate: () => { mutCount++; } }, { chatId: "chat-la", agent: "teacher" });
+		const toolsChat2 = createGlossaryTools({ store, onMutate: () => { mutCount++; } }, { chatId: "chat-eco", agent: "teacher" });
+		const toolsChat3 = createGlossaryTools({ store, onMutate: () => { mutCount++; } }, { chatId: "chat-neutral", agent: "teacher" });
+
+		const upsert1 = toolsChat1.find((t) => t.name === "glossary_upsert")!;
+		const upsert2 = toolsChat2.find((t) => t.name === "glossary_upsert")!;
+		const search3 = toolsChat3.find((t) => t.name === "glossary_search")!;
+		const mute2 = toolsChat2.find((t) => t.name === "glossary_mute")!;
+		const mute3 = toolsChat3.find((t) => t.name === "glossary_mute")!;
+
+		// Upsert two distinct senses via glossary_upsert with senseLabel
+		const r1 = await upsert1.execute("u1", {
+			term: "Vector",
+			senseLabel: "Linear algebra",
+			quickSummary: "Ordered tuple with magnitude and direction.",
+		});
+		const r2 = await upsert2.execute("u2", {
+			term: "Vector",
+			senseLabel: "Ecology",
+			kind: "process",
+			quickSummary: "Organism transmitting a pathogen between hosts.",
+		});
+		const slugLa = (r1.details as { entry: { slug: string } }).entry.slug;
+		const slugEco = (r2.details as { entry: { slug: string } }).entry.slug;
+		assert.notEqual(slugLa, slugEco);
+
+		// Search matches senseLabel and renders [senseLabel]
+		const searchRes = await search3.execute("s1", { query: "ecology" });
+		const searchDetails = searchRes.details as { results: Array<{ slug: string; senseLabel?: string }> };
+		assert.equal(searchDetails.results.length, 1);
+		assert.equal(searchDetails.results[0]!.slug, slugEco);
+		assert.equal(searchDetails.results[0]!.senseLabel, "Ecology");
+		assert.ok(searchRes.content[0]!.text.includes("[Ecology]"));
+
+		// MK-10: Neutral chat glossary_mute({ term: "Vector" }) returns ambiguous: true and mutates NEITHER
+		const prevMut = mutCount;
+		const ambig = await mute3.execute("m-ambig", { term: "Vector" });
+		const ambigDetails = ambig.details as {
+			ok: boolean;
+			ambiguous: boolean;
+			candidates: Array<{ slug: string; senseLabel?: string; muted: boolean }>;
+		};
+		assert.equal(ambigDetails.ok, false);
+		assert.equal(ambigDetails.ambiguous, true);
+		assert.equal(ambigDetails.candidates.length, 2);
+		assert.ok(ambigDetails.candidates.every((c) => typeof c.muted === "boolean"));
+		assert.equal(mutCount, prevMut, "MK-10: ambiguous mute must not mutate store");
+		assert.equal(store.get(slugLa)!.muted, false);
+		assert.equal(store.get(slugEco)!.muted, false);
+
+		// Matching chat disambiguates automatically
+		await mute2.execute("m-chat2", { term: "Vector", muted: true });
+		assert.equal(store.get(slugEco)!.muted, true);
+		assert.equal(store.get(slugLa)!.muted, false);
+
+		// Explicit senseLabel disambiguates in neutral chat
+		await mute3.execute("m-sense", { term: "Vector", senseLabel: "Linear algebra", muted: true });
+		assert.equal(store.get(slugLa)!.muted, true);
+
+		// Validation: non-string or over-length senseLabel rejected; non-matching senseLabel throws not found without muting sibling
+		await assert.rejects(() => mute3.execute("m-bad1", { term: "Vector", senseLabel: 123 }), /senseLabel must be a string/);
+		await assert.rejects(
+			() => mute3.execute("m-bad2", { term: "Vector", senseLabel: "x".repeat(MAX_SENSE_LABEL_LEN + 1) }),
+			new RegExp(`<= ${MAX_SENSE_LABEL_LEN}`),
+		);
+		await assert.rejects(
+			() => mute3.execute("m-bad3", { term: "Vector", senseLabel: "Nonexistent", muted: false }),
+			/not found/i,
+		);
+		assert.equal(store.get(slugLa)!.muted, true, "failed senseLabel lookup must never mutate sibling");
+
+		// BLOCKER-5: "CO" never collides with "Co" in glossary_mute({ term })
+		await upsert1.execute("u-co", { term: "Co", strictCase: true, quickSummary: "Cobalt element." });
+		await assert.rejects(() => mute3.execute("m-co-upper", { term: "CO", muted: true }), /not found/i);
+		assert.equal(store.get("co")!.muted, false, "CO must never mute Co");
 	});
 });

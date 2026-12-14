@@ -15,11 +15,14 @@ import type {
 import {
 	DEFAULT_GLOSSARY_LABELS,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SENSE_LABEL_LEN,
 	MAX_TERM_LEN,
 	MOST_LOOKED_UP_THRESHOLD,
 	entryEditFingerprint,
 	formatGlossaryLabel,
+	formatSensePillLabel,
 	type GlossaryEntry,
+	type GlossaryIndexItem,
 	type GlossaryKind,
 	type GlossaryUiLabels,
 	type GlossaryUpsertInput,
@@ -61,6 +64,8 @@ export function isChatRoute(pathname: string): boolean {
 
 export interface DetailSurfaceOptions {
 	slug?: string;
+	candidateSlugs?: readonly string[];
+	getIndexItem?: (slug: string) => GlossaryIndexItem | undefined;
 	createNew?: boolean;
 	initialEdit?: boolean;
 	trigger?: PluginInlineDecoratorEvent;
@@ -98,6 +103,18 @@ export function openDetailSurface(
 	}
 
 	const labels = options.labels ?? DEFAULT_GLOSSARY_LABELS;
+	const normalizedCandidates: string[] = [];
+	if (options.candidateSlugs) {
+		for (const s of options.candidateSlugs) {
+			if (s && !normalizedCandidates.includes(s)) {
+				normalizedCandidates.push(s);
+			}
+		}
+	}
+	if (options.slug && normalizedCandidates.length > 0 && !normalizedCandidates.includes(options.slug)) {
+		normalizedCandidates.unshift(options.slug);
+	}
+
 	let handleRef: PluginWidgetHandle<PluginSurfaceProps> | null = null;
 	let currentEntry: GlossaryEntry | null = null;
 	let currentRootEl: HTMLElement | null = null;
@@ -105,6 +122,7 @@ export function openDetailSurface(
 	let confirmDelete = false;
 	let loading = !options.createNew;
 	let errorMessage = "";
+	let loadSeq = 0;
 	let activeMountHandles: Array<{ dispose(): void }> = [];
 
 	const disposeChildren = () => {
@@ -116,6 +134,40 @@ export function openDetailSurface(
 			}
 		}
 		activeMountHandles = [];
+	};
+
+	const loadSense = (
+		slug: string,
+		container: HTMLElement,
+		signal: AbortSignal,
+		opts?: { resetEditing?: boolean; recordLookup?: boolean },
+	) => {
+		const seq = ++loadSeq;
+		if (opts?.recordLookup) {
+			options.recordLookup(slug);
+		}
+		void ctx
+			.call<{ entry: GlossaryEntry | null }>("glossary.get", { slug })
+			.then((res) => {
+				if (seq !== loadSeq || signal.aborted) return;
+				currentEntry = res.entry;
+				loading = false;
+				if (opts?.resetEditing) {
+					editing = false;
+					confirmDelete = false;
+					errorMessage = "";
+				}
+				if (currentEntry) {
+					handleRef?.update({ title: currentEntry.term });
+				}
+				render(container, signal);
+			})
+			.catch((err) => {
+				if (seq !== loadSeq || signal.aborted) return;
+				loading = false;
+				errorMessage = (err as Error).message;
+				render(container, signal);
+			});
 	};
 
 	const render = (container: HTMLElement, signal: AbortSignal) => {
@@ -205,6 +257,13 @@ export function openDetailSurface(
 		const badges = document.createElement("div");
 		badges.className = "cg-surface-badges";
 
+		if (entry.senseLabel) {
+			const senseBadge = document.createElement("span");
+			senseBadge.className = "cg-badge cg-badge--sense";
+			senseBadge.textContent = entry.senseLabel;
+			badges.appendChild(senseBadge);
+		}
+
 		const kindBadge = document.createElement("span");
 		kindBadge.className = "cg-badge";
 		kindBadge.textContent = entry.kind === "process" ? labels.process : labels.concept;
@@ -228,6 +287,50 @@ export function openDetailSurface(
 		titleWrap.appendChild(badges);
 		header.appendChild(titleWrap);
 		root.appendChild(header);
+
+		// Multi-sense switcher when >= 2 candidate senses exist
+		if (normalizedCandidates.length >= 2) {
+			const sensesRow = document.createElement("div");
+			sensesRow.className = "cg-surface-senses";
+			sensesRow.setAttribute("data-testid", "surface-sense-switcher");
+			sensesRow.setAttribute("role", "tablist");
+			sensesRow.setAttribute("aria-label", labels.otherMeanings);
+
+			const primaryIdxItem = options.getIndexItem?.(normalizedCandidates[0]!);
+			const primaryTerm = primaryIdxItem?.term ?? entry.term;
+			for (let idx = 0; idx < normalizedCandidates.length; idx++) {
+				const candSlug = normalizedCandidates[idx]!;
+				const isSelected = candSlug === entry.slug;
+				const idxItem = options.getIndexItem?.(candSlug);
+				const pillLabel = idxItem
+					? formatSensePillLabel(idxItem, primaryTerm, idx)
+					: candSlug === entry.slug
+						? formatSensePillLabel(
+								{
+									term: entry.term,
+									senseLabel: entry.senseLabel,
+									courseTags: entry.detailsByCourse.map((d) => d.courseTag),
+								},
+								primaryTerm,
+								idx,
+							)
+						: `#${idx + 1}`;
+				const pill = document.createElement("button");
+				pill.type = "button";
+				pill.className = isSelected ? "cg-sense-pill cg-sense-pill--active" : "cg-sense-pill";
+				pill.setAttribute("role", "tab");
+				pill.setAttribute("data-slug", candSlug);
+				pill.setAttribute("aria-selected", String(isSelected));
+				pill.textContent = pillLabel;
+				pill.addEventListener("click", () => {
+					if (candSlug !== currentEntry?.slug) {
+						loadSense(candSlug, container, signal, { resetEditing: true, recordLookup: true });
+					}
+				});
+				sensesRow.appendChild(pill);
+			}
+			root.appendChild(sensesRow);
+		}
 
 		// Action bar
 		const actionBar = document.createElement("div");
@@ -548,23 +651,7 @@ export function openDetailSurface(
 				}
 
 				if (options.slug && !options.createNew) {
-					void ctx
-						.call<{ entry: GlossaryEntry | null }>("glossary.get", { slug: options.slug })
-						.then((res) => {
-							if (signal.aborted) return;
-							currentEntry = res.entry;
-							loading = false;
-							if (currentEntry) {
-								handleRef?.update({ title: currentEntry.term });
-							}
-							render(container, signal);
-						})
-						.catch((err) => {
-							if (signal.aborted) return;
-							loading = false;
-							errorMessage = (err as Error).message;
-							render(container, signal);
-						});
+					loadSense(options.slug, container, signal);
 				}
 				return () => {
 					signal.removeEventListener("abort", detachBackdrop);
@@ -610,6 +697,15 @@ function renderEditForm(
 		name: "term",
 	});
 	form.appendChild(termField.wrapper);
+
+	// Optional sense/context label input
+	const senseField = createField(labels.senseLabelField, "input", {
+		value: existing?.senseLabel ?? "",
+		maxLength: MAX_SENSE_LABEL_LEN,
+		placeholder: labels.senseDisambiguateHint,
+		name: "senseLabel",
+	});
+	form.appendChild(senseField.wrapper);
 
 	// Kind select
 	const kindWrap = document.createElement("div");
@@ -743,6 +839,7 @@ function renderEditForm(
 		if (signal.aborted) return;
 		errorEl.textContent = "";
 		const term = termField.input.value.trim();
+		const senseLabel = senseField.input.value.trim();
 		const quickSummary = summaryInput.value.trim();
 		if (!term) {
 			errorEl.textContent = "Term is required.";
@@ -773,6 +870,7 @@ function renderEditForm(
 					}
 				: {}),
 			term,
+			...(senseLabel ? { senseLabel } : {}),
 			kind: kindSelect.value as GlossaryKind,
 			quickSummary,
 			summaryOrigin: "user",

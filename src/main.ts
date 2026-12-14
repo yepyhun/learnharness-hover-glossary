@@ -14,13 +14,18 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import { isChatRoute, openDetailSurface } from "./detail-surface.ts";
-import { GlossaryMatcher, createGlossaryMatcher } from "./matcher.ts";
+import {
+	GlossaryMatcher,
+	createGlossaryMatcher,
+	type GlossaryMatchContext,
+} from "./matcher.ts";
 import { mountOverviewView } from "./overview-view.ts";
 import { GlossaryTooltipController } from "./tooltip.ts";
 import {
 	DEFAULT_GLOSSARY_LABELS,
 	GLOSSARY_UPDATED_TOPIC,
 	LOOKUP_COOLDOWN_MS,
+	foldText,
 	mergeGlossaryLabels,
 	type GlossaryEntry,
 	type GlossaryIndexItem,
@@ -43,9 +48,21 @@ const SPOILER_PROMPT_SCOPES: ReadonlySet<string> = new Set([
 	"practice:prompt",
 ]);
 
-function extractChatIdFromPathname(pathname: string): string | undefined {
+const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+
+export function extractChatIdFromPathname(pathname: string): string | undefined {
 	const match = /^\/chat\/([^/?#]+)/.exec(pathname);
-	return match?.[1];
+	const raw = match?.[1];
+	if (!raw) return undefined;
+	let decoded = raw;
+	try {
+		decoded = decodeURIComponent(raw);
+	} catch {
+		decoded = raw;
+	}
+	const id = decoded.trim();
+	if (!id || id === "new") return undefined;
+	return id;
 }
 
 export interface ActivateFrontendOptions {
@@ -63,6 +80,7 @@ export async function activate(
 
 	let entriesList: GlossaryIndexItem[] = [];
 	const entriesBySlug = new Map<string, GlossaryIndexItem>();
+	const courseTagsByChatId = new Map<string, string[]>();
 	let currentLabels: GlossaryUiLabels = { ...DEFAULT_GLOSSARY_LABELS };
 	let loadError: string | undefined;
 	let matcher: GlossaryMatcher = createGlossaryMatcher([]);
@@ -115,13 +133,42 @@ export async function activate(
 		}
 	};
 
+	const getCurrentMatchContext = (): GlossaryMatchContext | undefined => {
+		const chatId = extractChatIdFromPathname(ctx.app.pathname());
+		if (!chatId) return undefined;
+		const courseTags = courseTagsByChatId.get(chatId);
+		return courseTags && courseTags.length > 0 ? { chatId, courseTags } : { chatId };
+	};
+
 	const applyIndex = (res: GlossaryIndexResponse) => {
 		entriesList = Array.isArray(res.entries) ? res.entries : [];
 		currentLabels = mergeGlossaryLabels(res.labels);
 		loadError = res.loadError;
 		entriesBySlug.clear();
+		courseTagsByChatId.clear();
+		const chatTagSets = new Map<string, Set<string>>();
 		for (const item of entriesList) {
 			entriesBySlug.set(item.slug, item);
+			if (!item.chatIds || item.chatIds.length === 0) continue;
+			for (const chatId of item.chatIds) {
+				if (!chatId) continue;
+				let tagSet = chatTagSets.get(chatId);
+				if (!tagSet) {
+					tagSet = new Set();
+					chatTagSets.set(chatId, tagSet);
+				}
+				for (const tag of item.courseTags) {
+					const trimmed = tag.trim();
+					if (trimmed && !GENERIC_COURSE_TAGS_FOLDED.has(foldText(trimmed))) {
+						tagSet.add(trimmed);
+					}
+				}
+			}
+		}
+		for (const [chatId, tagSet] of chatTagSets) {
+			if (tagSet.size > 0) {
+				courseTagsByChatId.set(chatId, Array.from(tagSet));
+			}
 		}
 		matcher = createGlossaryMatcher(entriesList);
 		syncSelectionAction(currentLabels.addToGlossary);
@@ -175,11 +222,14 @@ export async function activate(
 	const openEntrySurface = (
 		slug: string,
 		trigger?: Parameters<NonNullable<Parameters<PluginFrontendContext["registerInlineDecorator"]>[0]["onActivate"]>>[0],
+		candidateSlugs?: readonly string[],
 	) => {
 		activeSurface?.dispose();
 		activeSurface = openDetailSurface(ctx, {
 			slug,
 			trigger,
+			candidateSlugs,
+			getIndexItem: (s) => entriesBySlug.get(s),
 			labels: currentLabels,
 			recordLookup: recordLookupSilent,
 			onMutated: () => {
@@ -244,6 +294,9 @@ export async function activate(
 					// Avoid unhandled rejection on failed mute click
 				}
 			},
+			onOpenDetail: (slug, candidateSlugs, trigger) => {
+				openEntrySurface(slug, trigger, candidateSlugs);
+			},
 			canAskInSideChat: () => isChatRoute(ctx.app.pathname()),
 			onAskInSideChat: (slug, trigger) => {
 				if (!isChatRoute(ctx.app.pathname())) return;
@@ -278,17 +331,27 @@ export async function activate(
 				scopes: GLOSSARY_DECORATOR_SCOPES,
 				match(text, { scope }) {
 					if (SPOILER_PROMPT_SCOPES.has(scope)) return [];
-					return matcher.matchText(text);
+					return matcher.matchText(text, getCurrentMatchContext());
 				},
 				onEnter(info) {
-					tooltip?.handleEnter(info);
+					const candidateSlugs = matcher.resolveCandidatesForSpan(
+						info.matchedText,
+						info.key,
+						getCurrentMatchContext(),
+					);
+					tooltip?.handleEnter(info, candidateSlugs);
 				},
 				onLeave(info) {
 					tooltip?.handleLeave(info);
 				},
 				onActivate(info) {
 					tooltip?.closeImmediate();
-					openEntrySurface(info.key, info);
+					const candidateSlugs = matcher.resolveCandidatesForSpan(
+						info.matchedText,
+						info.key,
+						getCurrentMatchContext(),
+					);
+					openEntrySurface(candidateSlugs[0] ?? info.key, info, candidateSlugs);
 				},
 			}),
 		);

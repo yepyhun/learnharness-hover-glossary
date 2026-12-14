@@ -27,6 +27,7 @@ import {
 	MAX_DETAIL_MARKDOWN_LEN,
 	MAX_EXCERPT_LEN,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SENSE_LABEL_LEN,
 	MAX_TERM_LEN,
 	clampMarkdown,
 	clampText,
@@ -419,6 +420,7 @@ function extractAssistantResponseText(message: AssistantMessage): string {
 
 interface ExtractedRawItem {
 	term: string;
+	senseLabel?: string;
 	kind?: GlossaryKind;
 	aliases?: string[];
 	strictCase?: boolean;
@@ -474,6 +476,9 @@ export function parseExtractedEntriesJson(rawText: string, limit: number): Extra
 
 		const kind: GlossaryKind | undefined =
 			obj.kind === "process" ? "process" : obj.kind === "concept" ? "concept" : undefined;
+		const senseLabel = typeof obj.senseLabel === "string" && obj.senseLabel.trim()
+			? clampText(obj.senseLabel, MAX_SENSE_LABEL_LEN)
+			: undefined;
 		const aliases = Array.isArray(obj.aliases)
 			? obj.aliases.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
 			: undefined;
@@ -498,6 +503,7 @@ export function parseExtractedEntriesJson(rawText: string, limit: number): Extra
 
 		out.push({
 			term,
+			...(senseLabel ? { senseLabel } : {}),
 			...(kind ? { kind } : {}),
 			...(aliases && aliases.length > 0 ? { aliases } : {}),
 			...(obj.strictCase === true ? { strictCase: true } : {}),
@@ -859,8 +865,9 @@ export function buildExistingGlossaryContext(
 		bySlug.set(entry.slug, entry);
 	}
 
-	// P1: global payload hits (project muted: false so muted entries are still surfaced for dedup)
+	// P1: global payload hits (project muted: false and use matchTextDetailed so ALL colliding senses surface)
 	const p1Entries: GlossaryEntry[] = [];
+	const p1Slugs = new Set<string>();
 	if (payload.trim()) {
 		const matcher = createGlossaryMatcher(
 			allEntries.map((e) => ({
@@ -871,10 +878,11 @@ export function buildExistingGlossaryContext(
 				muted: false,
 			})),
 		);
-		const p1Slugs = new Set<string>();
-		for (const hit of matcher.matchText(payload)) {
-			if (bySlug.has(hit.key)) {
-				p1Slugs.add(hit.key);
+		for (const hit of matcher.matchTextDetailed(payload)) {
+			for (const candSlug of hit.candidateSlugs) {
+				if (bySlug.has(candSlug)) {
+					p1Slugs.add(candSlug);
+				}
 			}
 		}
 		for (const slug of p1Slugs) {
@@ -936,11 +944,14 @@ export function buildExistingGlossaryContext(
 	let totalChars = 0;
 	for (const entry of ordered) {
 		if (lines.length >= MAX_EXISTING_CONTEXT_ENTRIES) break;
+		const sensePart = entry.senseLabel ? ` [${entry.senseLabel}]` : "";
 		const aliases = entry.aliases.slice(0, 3);
-		const rawLine =
-			aliases.length > 0
-				? `- ${entry.term} (aliases: ${aliases.join(", ")})`
-				: `- ${entry.term}`;
+		const aliasPart = aliases.length > 0 ? ` (aliases: ${aliases.join(", ")})` : "";
+		const summaryPart =
+			p1Slugs.has(entry.slug) && entry.quickSummary
+				? ` \u2014 ${clampText(entry.quickSummary, 64)}`
+				: "";
+		const rawLine = `- ${entry.term}${sensePart}${aliasPart}${summaryPart}`;
 		const line = sanitizeGlossaryContextLine(rawLine);
 		const addedChars = (lines.length > 0 ? 1 : 0) + line.length;
 		if (totalChars + addedChars > MAX_EXISTING_CONTEXT_CHARS) {
@@ -968,7 +979,9 @@ export function buildSystemPrompt(mode: "preseed" | "delta" | "selection", maxEn
 	const backgroundGuidance = isBackgroundMode
 		? [
 				"HOVER PURPOSE & SELECTIVITY: Every extracted term is underlined inline across study chats as a hover tooltip. Include domain concepts, named models/frameworks, distinct sub-phases, and substantive framework components or stages that provide genuine disciplinary or exam-relevant definition value for the learner. Skip bare everyday words, generic discourse labels, or self-evident phrasing that add no domain insight and only create visual clutter.",
-				"EXISTING GLOSSARY DEDUP: When <existing_glossary> is present, skip concepts already listed there (including inflected, orthographic, or synonymous variants) by default; only return an already-listed concept if the new turns add meaningful new detail, processSteps, or genuine new aliases, and in that case reuse the exact canonical term from <existing_glossary>.",
+				"EXISTING GLOSSARY DEDUP: When <existing_glossary> is present, skip concepts already listed there (including inflected, orthographic, or synonymous variants) by default; only return an already-listed concept if the new turns add meaningful new detail, processSteps, or genuine new aliases, and in that case reuse the exact canonical term (and senseLabel if listed) from <existing_glossary>.",
+				'POLYSEMY / HOMONYMS: When a term in <source_data> shares the same spelling as an entry in <existing_glossary>, compare its actual meaning against the listed summary and [senseLabel]. If it is the same concept, skip it (or reuse the exact canonical term and senseLabel only when adding genuinely new detail, processSteps, or aliases). If it is a distinct concept or framework-specific meaning (homonym), emit it as a separate entry using the natural surface term plus a concise "senseLabel" (2-4 words naming the framework, model, or discipline), and never merge unrelated meanings.',
+				"ALIAS HYGIENE: Never put bare generic everyday words or another distinct concept's name into aliases (use qualified aliases or senseLabel for framework steps).",
 			]
 		: [];
 
@@ -982,7 +995,7 @@ export function buildSystemPrompt(mode: "preseed" | "delta" | "selection", maxEn
 		"Use aliases strictly for true synonyms, abbreviations, or alternate spellings of that exact same concept.",
 		`Write quickSummary (<= ${MAX_QUICK_SUMMARY_LEN} chars; aim for <= 140 chars on regular terms) as a standalone canonical hover essence stating what the concept physically or functionally IS (structure, mechanism, or defining criterion) and its core role in direct, clear language while keeping essential domain terms. For acronyms or abbreviations, start quickSummary by expanding what the letters stand for (plus the learner's language equivalent if different, up to ${MAX_QUICK_SUMMARY_LEN} chars) before the concise essence. Never write circular restatements/tautologies or trap the definition in single-turn incidental context or analogies; put turn-specific parallels and examples into detail.`,
 		"ALWAYS include detail for every substantive entry: a fuller Markdown explanation for the clicked full view. Ground detail first in the concept's broader domain identity (overall structure, main roles, key mechanisms, and distinctions across the subject — never narrow it solely to the current turn's angle), then briefly connect any lesson-specific role or parallel; expand on quickSummary rather than repeating it (and include ordered processSteps for processes).",
-		`Return ONLY valid JSON: {"entries":[{"term":"...","kind":"concept"|"process","aliases":["..."],"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"fuller markdown explanation for detail view","courseTag":"optional subject/course label"}]} (set "strictCase":true only when a non-acronym canonical term requires case-sensitive matching).`,
+		`Return ONLY valid JSON: {"entries":[{"term":"...","senseLabel":"optional 2-4 word context when polysemous","kind":"concept"|"process","aliases":["..."],"quickSummary":"<=${MAX_QUICK_SUMMARY_LEN} chars","processSteps":["step 1"],"detail":"fuller markdown explanation for detail view","courseTag":"optional subject/course label"}]} (set "strictCase":true only when a non-acronym canonical term requires case-sensitive matching).`,
 		'If no domain concepts or processes are present, return {"entries":[]}.',
 	].join("\n");
 }
@@ -1218,6 +1231,7 @@ export class GlossaryExtractor {
 
 				const preseedInputs: GlossaryUpsertInput[] = result.items.map((item) => ({
 					term: item.term,
+					...(item.senseLabel ? { senseLabel: item.senseLabel } : {}),
 					kind: item.kind,
 					aliases: item.aliases,
 					strictCase: item.strictCase,
@@ -1326,6 +1340,7 @@ export class GlossaryExtractor {
 
 			const deltaInputs: GlossaryUpsertInput[] = deltaResult.items.map((item) => ({
 				term: item.term,
+				...(item.senseLabel ? { senseLabel: item.senseLabel } : {}),
 				kind: item.kind,
 				aliases: item.aliases,
 				strictCase: item.strictCase,
@@ -1401,6 +1416,7 @@ export class GlossaryExtractor {
 		);
 
 		let term = fallbackTerm;
+		let senseLabel: string | undefined;
 		let quickSummary = fallbackSummary;
 		let kind: GlossaryKind = "concept";
 		let aliases: string[] | undefined;
@@ -1441,6 +1457,7 @@ export class GlossaryExtractor {
 							const first = parsed?.[0];
 							if (first) {
 								term = first.term;
+								senseLabel = first.senseLabel;
 								quickSummary = first.quickSummary;
 								if (first.kind) kind = first.kind;
 								aliases = first.aliases;
@@ -1463,6 +1480,7 @@ export class GlossaryExtractor {
 
 		const result = await this.store.upsert({
 			term,
+			...(senseLabel ? { senseLabel } : {}),
 			kind,
 			aliases,
 			strictCase,

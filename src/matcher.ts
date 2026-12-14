@@ -16,6 +16,19 @@ export interface MatchableEntry {
 	aliases?: readonly string[];
 	strictCase?: boolean;
 	muted?: boolean;
+	senseLabel?: string;
+	courseTags?: readonly string[];
+	chatIds?: readonly string[];
+	updatedAt?: string;
+}
+
+export interface GlossaryMatchContext {
+	chatId?: string;
+	courseTags?: readonly string[];
+}
+
+export interface GlossaryDetailedMatch extends PluginInlineDecorationRange {
+	candidateSlugs: string[];
 }
 
 type SeparatorKind = "none" | "space" | "hyphen" | "slash" | "other";
@@ -27,10 +40,22 @@ interface RawToken {
 	sepBefore: SeparatorKind;
 }
 
+interface TrieHit {
+	slug: string;
+	isCanonical: boolean;
+	isStrict: boolean;
+}
+
+interface EntryMatchMeta {
+	chatIds: ReadonlySet<string>;
+	courseTagsFolded: ReadonlySet<string>;
+	updatedAtMs: number;
+}
+
 interface StrictTrieNode {
 	children: Map<string, StrictTrieNode>;
-	slug?: string;
-	isCanonical?: boolean;
+	hits?: TrieHit[];
+	hasCanonical?: boolean;
 }
 
 interface PrefixBucketEntry {
@@ -46,8 +71,8 @@ interface FoldedLookup {
 }
 
 interface FoldedTrieNode {
-	slug?: string;
-	isCanonical?: boolean;
+	hits?: TrieHit[];
+	hasCanonical?: boolean;
 	spaceNext?: FoldedLookup;
 	hyphenNext?: FoldedLookup;
 	slashNext?: FoldedLookup;
@@ -56,7 +81,7 @@ interface FoldedTrieNode {
 interface MatchCandidate {
 	start: number;
 	end: number;
-	key: string;
+	hits: readonly TrieHit[];
 	tailSum: number;
 	isCanonical: boolean;
 	isStrict: boolean;
@@ -80,6 +105,54 @@ const MAX_FINAL_TAIL = 6;
 const MAX_MID_TAIL = 3;
 const TAIL_RATIO = 0.65;
 const DENSE_SEGMENT_TREE_THRESHOLD = 64;
+const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+
+function addTrieHit(
+	node: { hits?: TrieHit[]; hasCanonical?: boolean },
+	slug: string,
+	isCanonical: boolean,
+	isStrict: boolean,
+): void {
+	if (isCanonical) node.hasCanonical = true;
+	if (!node.hits) {
+		node.hits = [{ slug, isCanonical, isStrict }];
+		return;
+	}
+	for (let i = 0; i < node.hits.length; i++) {
+		const existing = node.hits[i]!;
+		if (existing.slug === slug) {
+			existing.isCanonical = existing.isCanonical || isCanonical;
+			existing.isStrict = existing.isStrict || isStrict;
+			return;
+		}
+	}
+	node.hits.push({ slug, isCanonical, isStrict });
+}
+
+function mergeTrieHits(lists: readonly (readonly TrieHit[])[]): TrieHit[] {
+	const merged: TrieHit[] = [];
+	const bySlug = new Map<string, TrieHit>();
+	for (let i = 0; i < lists.length; i++) {
+		const list = lists[i]!;
+		for (let j = 0; j < list.length; j++) {
+			const hit = list[j]!;
+			const prev = bySlug.get(hit.slug);
+			if (prev) {
+				prev.isCanonical = prev.isCanonical || hit.isCanonical;
+				prev.isStrict = prev.isStrict || hit.isStrict;
+			} else {
+				const copy: TrieHit = {
+					slug: hit.slug,
+					isCanonical: hit.isCanonical,
+					isStrict: hit.isStrict,
+				};
+				bySlug.set(hit.slug, copy);
+				merged.push(copy);
+			}
+		}
+	}
+	return merged;
+}
 
 /**
  * 1:1 UTF-16 normalization for matcher scans & indexing:
@@ -263,10 +336,7 @@ function insertStrictTerm(root: StrictTrieNode, term: string, slug: string, isCa
 		}
 		node = child;
 	}
-	if (!node.slug) {
-		node.slug = slug;
-		node.isCanonical = isCanonical;
-	}
+	addTrieHit(node, slug, isCanonical, true);
 }
 
 function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: string, isCanonical: boolean): void {
@@ -299,9 +369,8 @@ function insertFoldedTerm(rootLookup: FoldedLookup, rawTerm: string, slug: strin
 		}
 		node = insertFoldedLookupToken(currentLookup, tok.folded);
 	}
-	if (node && !node.slug) {
-		node.slug = slug;
-		node.isCanonical = isCanonical;
+	if (node) {
+		addTrieHit(node, slug, isCanonical, false);
 	}
 }
 
@@ -426,6 +495,7 @@ function acceptNonOverlappingSegmentTree(validCandidates: readonly MatchCandidat
 export class GlossaryMatcher {
 	private readonly strictRoot: StrictTrieNode = { children: new Map() };
 	private readonly foldedRoot: FoldedLookup = createFoldedLookup();
+	private readonly metaBySlug: Map<string, EntryMatchMeta> = new Map();
 	private readonly hasStrictEntries: boolean;
 	private readonly hasFoldedEntries: boolean;
 
@@ -436,6 +506,33 @@ export class GlossaryMatcher {
 		const activeEntries = entries
 			.filter((entry) => !entry.muted && Boolean(entry.slug))
 			.sort((a, b) => a.slug.localeCompare(b.slug));
+
+		for (const entry of activeEntries) {
+			const chatIds = new Set<string>();
+			if (entry.chatIds) {
+				for (const cid of entry.chatIds) {
+					const trimmed = typeof cid === "string" ? cid.trim() : "";
+					if (trimmed) chatIds.add(trimmed);
+				}
+			}
+			const courseTagsFolded = new Set<string>();
+			if (entry.courseTags) {
+				for (const tag of entry.courseTags) {
+					const trimmed = typeof tag === "string" ? tag.replace(/\s+/g, " ").trim() : "";
+					if (!trimmed) continue;
+					const folded = foldText(trimmed);
+					if (folded && !GENERIC_COURSE_TAGS_FOLDED.has(folded)) {
+						courseTagsFolded.add(folded);
+					}
+				}
+			}
+			const parsedMs = entry.updatedAt ? Date.parse(entry.updatedAt) : Number.NaN;
+			this.metaBySlug.set(entry.slug, {
+				chatIds,
+				courseTagsFolded,
+				updatedAtMs: Number.isFinite(parsedMs) ? parsedMs : 0,
+			});
+		}
 
 		const indexSurface = (
 			surface: string,
@@ -453,7 +550,7 @@ export class GlossaryMatcher {
 			}
 		};
 
-		// Pass 1: canonical terms claim Trie slots first so aliases never hijack them.
+		// Pass 1: canonical terms register first for deterministic hit order.
 		for (const entry of activeEntries) {
 			const canonical = entry.term?.trim();
 			if (canonical) {
@@ -461,7 +558,7 @@ export class GlossaryMatcher {
 			}
 		}
 
-		// Pass 2: aliases only claim unoccupied Trie slots (per-surface auto-strict).
+		// Pass 2: aliases append to multi-hit nodes so colliding senses are never lost.
 		for (const entry of activeEntries) {
 			if (!entry.aliases) continue;
 			for (const alias of entry.aliases) {
@@ -478,7 +575,94 @@ export class GlossaryMatcher {
 		this.hasFoldedEntries = foldedCount > 0;
 	}
 
-	matchText(text: string): PluginInlineDecorationRange[] {
+	private rankHits(hits: readonly TrieHit[], context?: GlossaryMatchContext): string[] {
+		if (hits.length === 1) {
+			return [hits[0]!.slug];
+		}
+
+		const activeChatId = context?.chatId?.trim() || undefined;
+		let contextTagsFolded: Set<string> | undefined;
+		if (context?.courseTags && context.courseTags.length > 0) {
+			for (const tag of context.courseTags) {
+				const trimmed = typeof tag === "string" ? tag.replace(/\s+/g, " ").trim() : "";
+				if (!trimmed) continue;
+				const folded = foldText(trimmed);
+				if (folded && !GENERIC_COURSE_TAGS_FOLDED.has(folded)) {
+					if (!contextTagsFolded) contextTagsFolded = new Set();
+					contextTagsFolded.add(folded);
+				}
+			}
+		}
+
+		const hasCourseOverlap = (meta: EntryMatchMeta | undefined): boolean => {
+			if (!contextTagsFolded || !meta || meta.courseTagsFolded.size === 0) return false;
+			for (const tag of contextTagsFolded) {
+				if (meta.courseTagsFolded.has(tag)) return true;
+			}
+			return false;
+		};
+
+		const anyHitInActiveChat = Boolean(
+			activeChatId && hits.some((h) => this.metaBySlug.get(h.slug)?.chatIds.has(activeChatId)),
+		);
+
+		const chatPriority = (hit: TrieHit, meta: EntryMatchMeta | undefined): number => {
+			if (!activeChatId) return 0;
+			const hasChat = meta ? meta.chatIds.has(activeChatId) : false;
+			if (hasChat) return hit.isCanonical ? 3 : 1;
+			// Global/unscoped canonical entries (no chat provenance, e.g. Knowledge Graph seeds or manual entries)
+			// must not be hijacked by an alias from another entry in the active chat.
+			if (hit.isCanonical && (!meta || meta.chatIds.size === 0)) return 2;
+			return 0;
+		};
+
+		const sorted = [...hits].sort((a, b) => {
+			const metaA = this.metaBySlug.get(a.slug);
+			const metaB = this.metaBySlug.get(b.slug);
+
+			// 1. Active chatId match (gated on anyHitInActiveChat so unscoped entries never bypass courseTags/recency in unseen chats)
+			if (anyHitInActiveChat) {
+				const aPrio = chatPriority(a, metaA);
+				const bPrio = chatPriority(b, metaB);
+				if (aPrio !== bPrio) return bPrio - aPrio;
+			}
+
+			// 2. Non-generic courseTags match
+			if (contextTagsFolded) {
+				const aCourse = hasCourseOverlap(metaA);
+				const bCourse = hasCourseOverlap(metaB);
+				if (aCourse !== bCourse) return aCourse ? -1 : 1;
+			}
+
+			// 3. Canonical term > alias
+			if (a.isCanonical !== b.isCanonical) return a.isCanonical ? -1 : 1;
+
+			// 4. Strict code match > folded match
+			if (a.isStrict !== b.isStrict) return a.isStrict ? -1 : 1;
+
+			// 5. updatedAtMs DESC
+			const aUpd = metaA?.updatedAtMs ?? 0;
+			const bUpd = metaB?.updatedAtMs ?? 0;
+			if (aUpd !== bUpd) return bUpd - aUpd;
+
+			// 6. Deterministic slug ASC
+			return a.slug.localeCompare(b.slug);
+		});
+
+		return sorted.map((h) => h.slug);
+	}
+
+	matchText(text: string, context?: GlossaryMatchContext): PluginInlineDecorationRange[] {
+		const detailed = this.matchTextDetailed(text, context);
+		if (detailed.length === 0) return [];
+		return detailed.map((span) => ({
+			start: span.start,
+			end: span.end,
+			key: span.key,
+		}));
+	}
+
+	matchTextDetailed(text: string, context?: GlossaryMatchContext): GlossaryDetailedMatch[] {
 		if (!text || (!this.hasStrictEntries && !this.hasFoldedEntries)) return [];
 
 		const candidates: MatchCandidate[] = [];
@@ -493,44 +677,106 @@ export class GlossaryMatcher {
 
 		if (candidates.length === 0) return [];
 
-		// Pre-filter invalid spans before threshold & coordinate compression (guarantees coords.length >= 2)
+		// Pre-filter invalid spans before grouping & coordinate compression (guarantees coords.length >= 2)
 		const validCandidates: MatchCandidate[] = [];
 		for (let i = 0; i < candidates.length; i++) {
 			const cand = candidates[i]!;
-			if (cand.start >= 0 && cand.end <= text.length && cand.start < cand.end) {
+			if (cand.start >= 0 && cand.end <= text.length && cand.start < cand.end && cand.hits.length > 0) {
 				validCandidates.push(cand);
 			}
 		}
 		if (validCandidates.length === 0) return [];
 
+		// O(K) numeric-key same-(start, end) grouping (zero string alloc, zero array copy on unique spans)
+		let grouped: MatchCandidate[];
+		if (validCandidates.length <= 1) {
+			grouped = validCandidates;
+		} else {
+			const stride = text.length + 1;
+			const spanIndex = new Map<number, number>();
+			grouped = [];
+			for (let i = 0; i < validCandidates.length; i++) {
+				const cand = validCandidates[i]!;
+				const numKey = cand.start * stride + cand.end;
+				const prevIdx = spanIndex.get(numKey);
+				if (prevIdx === undefined) {
+					spanIndex.set(numKey, grouped.length);
+					grouped.push(cand);
+				} else {
+					const prev = grouped[prevIdx]!;
+					if (cand.tailSum < prev.tailSum) {
+						grouped[prevIdx] = cand;
+					} else if (cand.tailSum === prev.tailSum) {
+						const mergedHits = mergeTrieHits([prev.hits, cand.hits]);
+						grouped[prevIdx] = {
+							start: prev.start,
+							end: prev.end,
+							hits: mergedHits,
+							tailSum: prev.tailSum,
+							isCanonical: prev.isCanonical || cand.isCanonical,
+							isStrict: prev.isStrict || cand.isStrict,
+						};
+					}
+				}
+			}
+		}
+
 		// Global longest-match-first: charLen DESC, tailSum ASC, canonical > alias, strict > folded, start ASC.
-		validCandidates.sort((a, b) => {
+		grouped.sort((a, b) => {
 			const lenDiff = (b.end - b.start) - (a.end - a.start);
 			if (lenDiff !== 0) return lenDiff;
 			if (a.tailSum !== b.tailSum) return a.tailSum - b.tailSum;
 			if (a.isCanonical !== b.isCanonical) return a.isCanonical ? -1 : 1;
 			if (a.isStrict !== b.isStrict) return a.isStrict ? -1 : 1;
 			if (a.start !== b.start) return a.start - b.start;
-			return a.key.localeCompare(b.key);
+			return a.hits[0]!.slug.localeCompare(b.hits[0]!.slug);
 		});
 
 		let accepted: MatchCandidate[];
-		if (validCandidates.length <= DENSE_SEGMENT_TREE_THRESHOLD) {
+		if (grouped.length <= DENSE_SEGMENT_TREE_THRESHOLD) {
 			accepted = [];
-			for (let i = 0; i < validCandidates.length; i++) {
-				const cand = validCandidates[i]!;
+			for (let i = 0; i < grouped.length; i++) {
+				const cand = grouped[i]!;
 				if (hasOverlap(accepted, cand.start, cand.end)) continue;
 				insertAcceptedSorted(accepted, cand);
 			}
 		} else {
-			accepted = acceptNonOverlappingSegmentTree(validCandidates);
+			accepted = acceptNonOverlappingSegmentTree(grouped);
 		}
 
-		return accepted.map((span) => ({
-			start: span.start,
-			end: span.end,
-			key: span.key,
-		}));
+		return accepted.map((span) => {
+			const candidateSlugs = this.rankHits(span.hits, context);
+			return {
+				start: span.start,
+				end: span.end,
+				key: candidateSlugs[0]!,
+				candidateSlugs,
+			};
+		});
+	}
+
+	/**
+	 * Resolve all active non-muted candidate slugs for a decorated span in live chat context.
+	 * Guards both branches with metaBySlug.has(fallbackKey) so muted/deleted keys never leak.
+	 */
+	resolveCandidatesForSpan(
+		matchedText: string,
+		fallbackKey: string,
+		context?: GlossaryMatchContext,
+	): string[] {
+		const trimmed = matchedText.trim();
+		const fallbackActive = Boolean(fallbackKey && this.metaBySlug.has(fallbackKey));
+		if (trimmed) {
+			const matches = this.matchTextDetailed(trimmed, context);
+			const fullHit = matches.find((m) => m.start === 0 && m.end === trimmed.length);
+			if (fullHit) {
+				if (fallbackActive && !fullHit.candidateSlugs.includes(fallbackKey)) {
+					return [...fullHit.candidateSlugs, fallbackKey];
+				}
+				return fullHit.candidateSlugs;
+			}
+		}
+		return fallbackActive ? [fallbackKey] : [];
 	}
 
 	private scanStrict(text: string, out: MatchCandidate[]): void {
@@ -544,13 +790,13 @@ export class GlossaryMatcher {
 			let node: StrictTrieNode | undefined = first;
 			let j = i + 1;
 			while (node) {
-				if (node.slug && hasStrictRightBoundary(text, j)) {
+				if (node.hits && node.hits.length > 0 && hasStrictRightBoundary(text, j)) {
 					out.push({
 						start: i,
 						end: j,
-						key: node.slug,
+						hits: node.hits,
 						tailSum: 0,
-						isCanonical: node.isCanonical === true,
+						isCanonical: node.hasCanonical === true,
 						isStrict: true,
 					});
 				}
@@ -586,13 +832,13 @@ export class GlossaryMatcher {
 		// 1. Exact token match (tail = 0)
 		const exactNode = lookup.exact.get(folded);
 		if (exactNode) {
-			if (exactNode.slug) {
+			if (exactNode.hits && exactNode.hits.length > 0) {
 				out.push({
 					start: startOffset,
 					end: tok.end,
-					key: exactNode.slug,
+					hits: exactNode.hits,
 					tailSum: tailSoFar,
-					isCanonical: exactNode.isCanonical === true,
+					isCanonical: exactNode.hasCanonical === true,
 					isStrict: false,
 				});
 			}
@@ -613,13 +859,13 @@ export class GlossaryMatcher {
 					if (!PURE_LETTER_TAIL_RE.test(folded.slice(item.token.length))) continue;
 
 					const nextTailSum = tailSoFar + tail;
-					if (item.node.slug) {
+					if (item.node.hits && item.node.hits.length > 0) {
 						out.push({
 							start: startOffset,
 							end: tok.end,
-							key: item.node.slug,
+							hits: item.node.hits,
 							tailSum: nextTailSum,
-							isCanonical: item.node.isCanonical === true,
+							isCanonical: item.node.hasCanonical === true,
 							isStrict: false,
 						});
 					}

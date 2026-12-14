@@ -7,9 +7,13 @@ import test from "node:test";
 import { GlossaryStore, loadLocaleOverrides, renameWithRetrySync } from "../src/store.ts";
 import {
 	LOOKUP_COOLDOWN_MS,
+	MAX_DETAIL_MARKDOWN_LEN,
 	MAX_LOCALE_LABEL_LEN,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SENSE_LABEL_LEN,
 	MAX_SLUG_LEN,
+	MAX_SOURCES,
+	clampMarkdown,
 	disambiguateSlug,
 	entryEditFingerprint,
 	slugifyTerm,
@@ -2221,5 +2225,399 @@ test("v1.2.0 D7-store (B5): optimistic concurrency rejects stale edits (includin
 				}),
 			/deleted while editing/i,
 		);
+	});
+});
+
+test("v1.3.0 MK-1/MK-2/MK-3 & P-6: polysemy sense separation, Tier-2 gate, legacy backfill, B4/W4 Case-0 guard, and Case-3 routing", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// 1. MK-1: Distinct explicit senseLabel splits cleanly across chats AND intra-batch
+		const batchRes = await store.upsertBatch([
+			{
+				term: "Vector",
+				senseLabel: "Linear algebra",
+				kind: "concept",
+				quickSummary: "Ordered tuple of numbers with magnitude and direction in a vector space.",
+				source: { chatId: "chat-la", messageId: "m1" },
+				summaryOrigin: "llm",
+			},
+			{
+				term: "Vector",
+				senseLabel: "Ecology",
+				kind: "process",
+				aliases: ["Disease vector"],
+				quickSummary: "Organism transmitting a pathogen between hosts across populations.",
+				processSteps: ["Acquire pathogen", "Transmit to host"],
+				source: { chatId: "chat-eco", messageId: "m1" },
+				summaryOrigin: "llm",
+			},
+		]);
+		assert.equal(batchRes.createdCount, 2, "MK-1: distinct senseLabels must mint 2 entries");
+		assert.equal(store.count, 2);
+		const vecFamily = store.findByCanonicalTerm("Vector");
+		assert.equal(vecFamily.length, 2);
+		const vecLa = vecFamily.find((e) => e.senseLabel === "Linear algebra")!;
+		const vecEco = vecFamily.find((e) => e.senseLabel === "Ecology")!;
+		assert.equal(vecLa.kind, "concept");
+		assert.equal(vecLa.processSteps, undefined);
+		assert.equal(vecEco.kind, "process");
+		assert.deepEqual(vecEco.processSteps, ["Acquire pathogen", "Transmit to host"]);
+
+		// Case 3: unlabeled update from chat-eco routes strictly to Ecology sense
+		await store.upsert({
+			term: "Vector",
+			quickSummary: "Additional ecology note.",
+			detail: "Mosquitoes transmit parasites between vertebrate hosts.",
+			courseTag: "Ecology",
+			source: { chatId: "chat-eco", messageId: "m2" },
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		assert.equal(store.count, 2);
+		assert.equal(store.get(vecEco.slug)!.detailsByCourse.length, 1);
+		assert.equal(store.get(vecLa.slug)!.detailsByCourse.length, 0);
+
+		// 2. MK-1 & MK-2: Tier 2 canonical<->alias (>= 5-char safe cross-surface, both 2a & 2b) is gated by areSensesCompatible Rule 1
+		await store.upsert({
+			term: "Reflection",
+			senseLabel: "Optics",
+			aliases: ["Resonance"],
+			quickSummary: "Bouncing of a wavefront at an optical boundary between two media.",
+			source: { chatId: "chat-optics", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		const resonanceRes = await store.upsert({
+			term: "Resonance",
+			senseLabel: "Acoustics",
+			quickSummary: "Amplified oscillation when driving frequency matches a cavity's natural mode.",
+			source: { chatId: "chat-acoustics", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		assert.equal(
+			resonanceRes.created,
+			true,
+			"MK-1/MK-2 (Dir 2a): distinct senseLabel on >=5-char surface must NOT cross-merge into Reflection via alias",
+		);
+		assert.notEqual(resonanceRes.entry.slug, "reflection");
+
+		await store.upsert({
+			term: "Harmonic",
+			senseLabel: "Music theory",
+			quickSummary: "Integer-multiple pitch component shaping instrumental timbre.",
+			source: { chatId: "chat-music", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		const overtoneRes = await store.upsert({
+			term: "Overtones",
+			senseLabel: "Quantum mechanics",
+			aliases: ["Harmonic"],
+			quickSummary: "Higher vibrational energy transition levels in an anharmonic potential well.",
+			source: { chatId: "chat-qm", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		assert.equal(
+			overtoneRes.created,
+			true,
+			"MK-1/MK-2 (Dir 2b): incoming safe alias matching existing >=5-char canonical must NOT cross-merge across distinct senseLabels",
+		);
+		assert.notEqual(overtoneRes.entry.slug, "harmonic");
+
+		// 3. MK-3 & P-6: Unlabeled structural conflict across chats splits cleanly
+		await store.upsert({
+			term: "Kernel",
+			kind: "process",
+			quickSummary: "Operating system core managing hardware scheduling, interrupts, and virtual memory.",
+			processSteps: ["Trap system call", "Schedule processor thread"],
+			source: { chatId: "chat-os", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		const kernelLa = await store.upsert({
+			term: "Kernel",
+			kind: "concept",
+			quickSummary: "Subspace of domain elements mapped to the zero element by a linear transformation.",
+			source: { chatId: "chat-la", messageId: "m2" },
+			summaryOrigin: "llm",
+		});
+		assert.equal(kernelLa.created, true, "MK-3: unlabeled OS process vs LA concept across chats must split");
+		assert.equal(store.findByCanonicalTerm("Kernel").length, 2);
+
+		// 4. P-6: Zero false-positive split on multi-chat same-concept STEM + legacy backfill + Stage-1 seed upgrade
+		const prot1 = await store.upsert({
+			term: "Proteasome",
+			kind: "concept",
+			quickSummary: "Barrel-shaped protease complex degrading ubiquitin-tagged intracellular proteins into peptides.",
+			source: { chatId: "chat-bio-1", messageId: "m1" },
+			summaryOrigin: "llm",
+		});
+		const prot2 = await store.upsert({
+			term: "Proteasome",
+			kind: "concept",
+			senseLabel: "Cell biology",
+			quickSummary: "Protease complex breaking down ubiquitin-tagged proteins into short peptide fragments.",
+			source: { chatId: "chat-bio-2", messageId: "m1" },
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		assert.equal(prot2.created, false, "P-6: multi-chat same STEM concept with >=2 shared stems must merge & backfill senseLabel");
+		assert.equal(prot2.entry.slug, prot1.entry.slug);
+		assert.equal(prot2.entry.senseLabel, "Cell biology");
+
+		const seed1 = await store.upsert({
+			term: "Ribosome",
+			kind: "concept",
+			quickSummary: "Molecular machine synthesizing polypeptides from messenger templates.",
+			summaryOrigin: "seed",
+		});
+		const seedUpgraded = await store.upsert({
+			term: "Ribosome",
+			senseLabel: "Molecular biology",
+			kind: "concept",
+			quickSummary: "Ribonucleoprotein complex translating codon sequences into amino acid chains.",
+			source: { chatId: "chat-mol", messageId: "m1" },
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		assert.equal(seedUpgraded.created, false, "P-6: unlabeled Stage-1 seed must upgrade cleanly with senseLabel");
+		assert.equal(seedUpgraded.entry.slug, seed1.entry.slug);
+		assert.equal(seedUpgraded.entry.senseLabel, "Molecular biology");
+
+		// 5. P-6 Case 0 baseSlug collision guard: CO vs Co AND renamed Meiosis at mitosis + incoming Mitosis
+		const co1 = await store.upsert({
+			term: "CO",
+			strictCase: true,
+			quickSummary: "Carbon monoxide diatomic gas.",
+		});
+		const co2 = await store.upsert({
+			term: "Co",
+			strictCase: true,
+			quickSummary: "Cobalt transition metal element.",
+		});
+		assert.equal(co1.created, true);
+		assert.equal(co2.created, true);
+		assert.notEqual(co1.entry.slug, co2.entry.slug);
+
+		await store.upsert({ term: "Mitosis", quickSummary: "Initial nuclear division." });
+		await store.upsert({
+			slug: "mitosis",
+			term: "Meiosis",
+			quickSummary: "Reductional cell division producing haploid gametes.",
+			replaceCollections: true,
+		});
+		const freshMitosis = await store.upsert({
+			term: "Mitosis",
+			quickSummary: "Equational nuclear division producing identical daughter nuclei.",
+		});
+		assert.equal(freshMitosis.created, true, "Case 0 must never overwrite renamed Meiosis occupying mitosis slug");
+		assert.notEqual(freshMitosis.entry.slug, "mitosis");
+		assert.equal(store.get("mitosis")!.term, "Meiosis");
+	});
+});
+
+test("v1.3.0 P-5 (MK-4) & P-7 (MK-5): chat-diverse latest-timestamp sources, paraphrase bloat guard & word-boundary clampMarkdown", async () => {
+	await withTempDir(async (dir) => {
+		let clock = Date.parse("2026-08-01T10:00:00.000Z");
+		const store = new GlossaryStore(dir, { now: () => clock });
+		store.load();
+
+		// P-5 / MK-4: 15 messages in chat-B after 1 message in chat-A preserves BOTH chatIds
+		await store.upsert({
+			term: "Diffusion",
+			quickSummary: "Net passive movement of particles down a concentration gradient.",
+			source: { chatId: "chat-A", messageId: "m1", addedAt: new Date(clock).toISOString() },
+		});
+		for (let i = 1; i <= 15; i++) {
+			clock += 60_000;
+			await store.upsert({
+				term: "Diffusion",
+				quickSummary: "Net passive movement of particles down a concentration gradient.",
+				source: { chatId: "chat-B", messageId: `m${i}`, addedAt: new Date(clock).toISOString() },
+				preserveExistingSummary: true,
+			});
+		}
+		const diffEntry = store.get("diffusion")!;
+		assert.equal(diffEntry.sources.length, MAX_SOURCES);
+		const indexItem = store.listIndex().find((e) => e.slug === "diffusion")!;
+		assert.ok(indexItem.chatIds?.includes("chat-A"), "MK-4: chat-A must NOT be evicted by 15 chat-B sources");
+		assert.ok(indexItem.chatIds?.includes("chat-B"));
+
+		// Latest-timestamp dedup for out-of-order duplicate (chatId, messageId)
+		const newerTs = "2026-08-05T12:00:00.000Z";
+		const olderTs = "2026-08-01T01:00:00.000Z";
+		await store.upsert({
+			term: "Osmosis",
+			quickSummary: "Solvent movement across a semipermeable membrane.",
+			sources: [
+				{ chatId: "chat-dup", messageId: "m1", excerpt: "Newer excerpt", addedAt: newerTs },
+				{ chatId: "chat-dup", messageId: "m1", excerpt: "Older excerpt", addedAt: olderTs },
+			],
+		});
+		assert.equal(store.get("osmosis")!.sources[0]!.addedAt, newerTs);
+		assert.equal(store.get("osmosis")!.sources[0]!.excerpt, "Newer excerpt");
+
+		// P-7 / MK-5: 6 slightly rephrased LLM paragraphs do NOT bloat detailsByCourse
+		const paraphrases = [
+			"Thermal conductivity quantifies how rapidly heat energy transfers through solid materials under a temperature gradient.",
+			"Thermal conductivity measures how rapidly heat energy transfers through solid materials across a temperature gradient.",
+			"Thermal conductivity describes how rapidly heat energy transfers through solid materials along a temperature gradient.",
+			"Thermal conductivity indicates how rapidly heat energy transfers through solid materials with a temperature gradient.",
+			"Thermal conductivity expresses how rapidly heat energy transfers through solid materials given a temperature gradient.",
+			"Thermal conductivity evaluates how rapidly heat energy transfers through solid materials under a temperature gradient.",
+		];
+		for (let i = 0; i < paraphrases.length; i++) {
+			await store.upsert({
+				term: "Thermal conductivity",
+				quickSummary: "Material property governing steady-state heat conduction flux.",
+				courseTag: "Thermodynamics",
+				detail: paraphrases[i],
+				summaryOrigin: "llm",
+				preserveExistingSummary: true,
+			});
+		}
+		const tc = store.get("thermal-conductivity")!;
+		assert.equal(tc.detailsByCourse.length, 1);
+		assert.equal(
+			tc.detailsByCourse[0]!.markdown,
+			paraphrases[0],
+			"MK-5: redundant LLM paraphrases (>= 0.72 stem containment) must not append-bloat",
+		);
+
+		// Near-cap guard (>= 1880 chars prevents tiny mid-word chop)
+		const longBase = `${"Fundamental thermodynamic equilibrium principle across closed systems. ".repeat(28)}End.`;
+		assert.ok(longBase.length >= 1880 && longBase.length < MAX_DETAIL_MARKDOWN_LEN);
+		await store.upsert({
+			term: "Equilibrium",
+			quickSummary: "Macroscopic state with zero net driving force.",
+			courseTag: "Thermodynamics",
+			detail: longBase,
+			summaryOrigin: "llm",
+		});
+		await store.upsert({
+			term: "Equilibrium",
+			quickSummary: "Macroscopic state with zero net driving force.",
+			courseTag: "Thermodynamics",
+			detail: "Completely distinct secondary paragraph discussing chemical potential gradients and phase boundaries.",
+			summaryOrigin: "llm",
+			preserveExistingSummary: true,
+		});
+		const eq = store.get("equilibrium")!;
+		assert.equal(eq.detailsByCourse[0]!.markdown, longBase, "near-cap guard must prevent mid-word chop");
+
+		// clampMarkdown snaps cleanly at word/newline boundary within final 20%
+		const clamped = clampMarkdown("First complete sentence about thermodynamics and statistical mechanics.", 50);
+		assert.ok(clamped.length <= 50);
+		assert.equal(clamped.endsWith("\u2026"), true);
+		assert.equal(clamped.includes("statis\u2026"), false, "clampMarkdown must not chop mid-word");
+	});
+});
+
+test("v1.3.0 M-1..M-4: lossless v1.2.0 load, .bak senseLabel recovery, senseLabel edit fingerprint & atomic batch rollback", async () => {
+	await withTempDir(async (dir) => {
+		// M-1: Lossless v1.2.0 glossary.json load (no senseLabel, version: 1)
+		const v120Payload = {
+			version: 1,
+			entries: {
+				eigenvalue: {
+					slug: "eigenvalue",
+					term: "Eigenvalue",
+					kind: "concept",
+					aliases: ["Characteristic value"],
+					quickSummary: "Scalar scaling factor for an eigenvector under a linear transformation.",
+					detailsByCourse: [
+						{ courseTag: "Linear Algebra", markdown: "Solves Av = lambda v.", updatedAt: "2026-05-01T10:00:00.000Z" },
+					],
+					sources: [
+						{ chatId: "chat-legacy-1", messageId: "m1", addedAt: "2026-05-01T10:00:00.000Z" },
+					],
+					muted: false,
+					lookupCount: 4,
+					lastLookedUpAt: "2026-05-02T10:00:00.000Z",
+					createdAt: "2026-05-01T10:00:00.000Z",
+					updatedAt: "2026-05-01T10:00:00.000Z",
+				},
+			},
+			watermarks: { chatMessages: {}, sideChatMessages: {}, seededChats: {} },
+		};
+		fs.writeFileSync(path.join(dir, "glossary.json"), JSON.stringify(v120Payload, null, 2), "utf8");
+
+		const store1 = new GlossaryStore(dir);
+		store1.load();
+		assert.equal(store1.loadError, undefined, "M-1: v1.2.0 file must load with zero loadError");
+		assert.equal(store1.count, 1);
+		const idx = store1.listIndex();
+		assert.deepEqual(idx[0]!.chatIds, ["chat-legacy-1"], "M-1: listIndex must derive chatIds from legacy sources");
+		assert.equal(idx[0]!.senseLabel, undefined);
+
+		// M-2: .bak recovery preserves senseLabel across disambiguated senses
+		await store1.upsertBatch([
+			{
+				term: "Matrix",
+				senseLabel: "Mathematics",
+				quickSummary: "Rectangular array of numbers representing a linear map.",
+			},
+			{
+				term: "Matrix",
+				senseLabel: "Materials science",
+				quickSummary: "Continuous binding phase surrounding reinforcing fibers in a composite.",
+			},
+		]);
+		// Trigger one more clean write so .bak contains both Matrix senses
+		await store1.upsert({
+			term: "Scalar",
+			quickSummary: "Single numeric quantity without direction.",
+		});
+		fs.writeFileSync(path.join(dir, "glossary.json"), "{corrupt json!!!", "utf8");
+
+		const store2 = new GlossaryStore(dir);
+		store2.load();
+		assert.ok(store2.loadError, "M-2: corrupt primary should report recovery warning");
+		const recoveredMatrix = store2.findByCanonicalTerm("Matrix");
+		assert.equal(recoveredMatrix.length, 2, "M-2: .bak recovery must preserve both polysemous senses");
+		assert.deepEqual(
+			recoveredMatrix.map((e) => e.senseLabel).sort(),
+			["Materials science", "Mathematics"],
+		);
+
+		// M-3: Concurrent senseLabel edit caught by expectedFingerprint
+		const mathMatrix = recoveredMatrix.find((e) => e.senseLabel === "Mathematics")!;
+		const staleFp = entryEditFingerprint(mathMatrix);
+		await store2.upsert({
+			slug: mathMatrix.slug,
+			term: mathMatrix.term,
+			senseLabel: "Linear algebra",
+			quickSummary: mathMatrix.quickSummary,
+			replaceCollections: true,
+		});
+		await assert.rejects(
+			() =>
+				store2.upsert({
+					slug: mathMatrix.slug,
+					term: mathMatrix.term,
+					senseLabel: "Pure math",
+					quickSummary: mathMatrix.quickSummary,
+					replaceCollections: true,
+					expectedFingerprint: staleFp,
+				}),
+			/modified concurrently/i,
+			"M-3: senseLabel change must invalidate stale edit fingerprint",
+		);
+		assert.ok(MAX_SENSE_LABEL_LEN === 48);
+	});
+
+	// M-4: Intra-batch polysemy full rollback on error
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		await assert.rejects(
+			() =>
+				store.upsertBatch([
+					{ term: "Vector", senseLabel: "Linear algebra", quickSummary: "Directed magnitude tuple." },
+					{ term: "Vector", senseLabel: "Ecology", quickSummary: "Pathogen-carrying organism." },
+					{ term: "", quickSummary: "Invalid empty term triggers rollback." },
+				]),
+			/non-empty string/i,
+		);
+		assert.equal(store.count, 0, "M-4: failed batch must roll back BOTH disambiguated senses");
 	});
 });

@@ -7,12 +7,13 @@ import type {
 	PluginAgentKind,
 	PluginToolContext,
 } from "learnharness-plugin-api";
-import type { GlossaryStore } from "./store.ts";
+import { foldSenseLabel, type GlossaryStore } from "./store.ts";
 import {
 	MAX_ALIASES,
 	MAX_DETAIL_MARKDOWN_LEN,
 	MAX_PROCESS_STEPS,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SENSE_LABEL_LEN,
 	MAX_TERM_LEN,
 	clampMarkdown,
 	extractCourseTags,
@@ -31,6 +32,10 @@ const UPSERT_SCHEMA = {
 		term: {
 			type: "string",
 			description: `Single atomic canonical term or process name (one entry per distinct concept, sub-phase, or variant; max ${MAX_TERM_LEN} chars).`,
+		},
+		senseLabel: {
+			type: "string",
+			description: `Optional concise 2-4 word context/framework label to disambiguate polysemous terms (max ${MAX_SENSE_LABEL_LEN} chars). Always pass when a term has multiple meanings.`,
 		},
 		kind: {
 			type: "string",
@@ -118,6 +123,10 @@ const MUTE_SCHEMA = {
 			type: "string",
 			description: "Alternative to slug: term name to resolve to a slug.",
 		},
+		senseLabel: {
+			type: "string",
+			description: `Optional senseLabel to disambiguate when muting by term (max ${MAX_SENSE_LABEL_LEN} chars).`,
+		},
 		muted: {
 			type: "boolean",
 			description: "True to hide inline highlights (default true), false to unmute.",
@@ -144,7 +153,7 @@ export function createGlossaryTools(
 	const upsertTool: AgentTool = {
 		name: "glossary_upsert",
 		label: "Save Glossary Entry",
-		description: "Create or update a Hover Glossary entry (concept or multi-step process) for inline hover definitions.",
+		description: "Create or update a Hover Glossary entry (concept or multi-step process) for inline hover definitions. Pass senseLabel when a term has multiple meanings across frameworks or disciplines.",
 		parameters: UPSERT_SCHEMA,
 		async execute(_toolCallId, rawParams, signal) {
 			if (signal?.aborted) throw new Error("Tool call aborted");
@@ -156,6 +165,17 @@ export function createGlossaryTools(
 			const term = params.term.trim();
 			if (term.length > MAX_TERM_LEN) {
 				throw new Error(`term must be <= ${MAX_TERM_LEN} characters`);
+			}
+			let senseLabel: string | undefined;
+			if (params.senseLabel !== undefined) {
+				if (typeof params.senseLabel !== "string") {
+					throw new Error("senseLabel must be a string");
+				}
+				const trimmedSense = params.senseLabel.replace(/\s+/g, " ").trim();
+				if (trimmedSense.length > MAX_SENSE_LABEL_LEN) {
+					throw new Error(`senseLabel must be <= ${MAX_SENSE_LABEL_LEN} characters`);
+				}
+				if (trimmedSense) senseLabel = trimmedSense;
 			}
 			if (typeof params.quickSummary !== "string" || !params.quickSummary.trim()) {
 				throw new Error("quickSummary must be a non-empty string");
@@ -203,6 +223,7 @@ export function createGlossaryTools(
 
 			const res = await deps.store.upsert({
 				term,
+				...(senseLabel ? { senseLabel } : {}),
 				kind: params.kind as GlossaryKind | undefined,
 				quickSummary: rawSummary,
 				summaryOrigin: "llm",
@@ -273,6 +294,7 @@ export function createGlossaryTools(
 				.map((entry) => {
 					if (!query) return { entry, score: 1 };
 					const termFolded = foldText(entry.term);
+					const senseFolded = entry.senseLabel ? foldText(entry.senseLabel) : "";
 					const aliasFolded = entry.aliases.map((a) => foldText(a));
 					const summaryFolded = foldText(entry.quickSummary);
 					const detailsFolded = entry.detailsByCourse.map((d) => foldText(`${d.courseTag} ${d.markdown}`)).join(" ");
@@ -281,6 +303,7 @@ export function createGlossaryTools(
 					if (termFolded === query || entry.slug === query) score = 100;
 					else if (aliasFolded.includes(query)) score = 90;
 					else if (termFolded.startsWith(query)) score = 80;
+					else if (senseFolded && senseFolded.includes(query)) score = 70;
 					else if (termFolded.includes(query)) score = 60;
 					else if (aliasFolded.some((a) => a.includes(query))) score = 50;
 					else if (summaryFolded.includes(query)) score = 30;
@@ -310,6 +333,7 @@ export function createGlossaryTools(
 			const results = scored.slice(0, limit).map(({ entry }) => ({
 				slug: entry.slug,
 				term: entry.term,
+				...(entry.senseLabel ? { senseLabel: entry.senseLabel } : {}),
 				kind: entry.kind,
 				aliases: entry.aliases,
 				quickSummary: entry.quickSummary,
@@ -321,7 +345,8 @@ export function createGlossaryTools(
 			}));
 
 			const summaryLines = results.map(
-				(r) => `- ${r.term} (${r.slug}, ${r.kind}, lookups: ${r.lookupCount}${r.lastLookedUpAt ? `, last: ${r.lastLookedUpAt}` : ""}${r.muted ? ", muted" : ""}): ${r.quickSummary}`,
+				(r) =>
+					`- ${r.term}${r.senseLabel ? ` [${r.senseLabel}]` : ""} (${r.slug}, ${r.kind}, lookups: ${r.lookupCount}${r.lastLookedUpAt ? `, last: ${r.lastLookedUpAt}` : ""}${r.muted ? ", muted" : ""}): ${r.quickSummary}`,
 			);
 
 			return {
@@ -356,13 +381,71 @@ export function createGlossaryTools(
 				throw new Error("muted must be a boolean");
 			}
 
+			let senseLabelFilter: string | undefined;
+			if (params.senseLabel !== undefined) {
+				if (typeof params.senseLabel !== "string") {
+					throw new Error("senseLabel must be a string");
+				}
+				const trimmedSense = params.senseLabel.replace(/\s+/g, " ").trim();
+				if (trimmedSense.length > MAX_SENSE_LABEL_LEN) {
+					throw new Error(`senseLabel must be <= ${MAX_SENSE_LABEL_LEN} characters`);
+				}
+				if (trimmedSense) senseLabelFilter = trimmedSense;
+			}
+
 			let targetSlug: string | undefined;
 			if (typeof params.slug === "string" && params.slug.trim()) {
 				const s = params.slug.trim();
 				if (isForbiddenKey(s)) throw new Error(`Forbidden slug: ${s}`);
 				targetSlug = s;
 			} else if (typeof params.term === "string" && params.term.trim()) {
-				targetSlug = slugifyTerm(params.term.trim());
+				const rawTerm = params.term.trim();
+				let matches = deps.store.findByCanonicalTerm(rawTerm);
+				if (senseLabelFilter) {
+					const targetFolded = foldSenseLabel(senseLabelFilter);
+					matches = matches.filter(
+						(m) => Boolean(m.senseLabel && foldSenseLabel(m.senseLabel) === targetFolded),
+					);
+				}
+				if (matches.length === 0) {
+					const fallbackSlug = slugifyTerm(rawTerm);
+					if (deps.store.get(fallbackSlug)) {
+						throw new Error(
+							`Glossary entry not found: ${rawTerm}${senseLabelFilter ? ` [${senseLabelFilter}]` : ""}`,
+						);
+					}
+					targetSlug = fallbackSlug;
+				} else if (matches.length === 1) {
+					targetSlug = matches[0]!.slug;
+				} else {
+					const chatMatches = context.chatId
+						? matches.filter((m) => m.sources.some((s) => s.chatId === context.chatId))
+						: [];
+					if (chatMatches.length === 1) {
+						targetSlug = chatMatches[0]!.slug;
+					} else {
+						const candidates = matches.map((m) => ({
+							slug: m.slug,
+							term: m.term,
+							...(m.senseLabel ? { senseLabel: m.senseLabel } : {}),
+							quickSummary: m.quickSummary,
+							muted: m.muted,
+						}));
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Multiple glossary senses match "${rawTerm}". Call glossary_mute with a specific slug:\n${candidates.map((c) => `- ${c.slug}: ${c.term}${c.senseLabel ? ` [${c.senseLabel}]` : ""} \u2014 ${c.quickSummary}`).join("\n")}`,
+								},
+							],
+							details: {
+								ok: false,
+								ambiguous: true,
+								candidates,
+							},
+						};
+					}
+				}
 			} else {
 				throw new Error("Provide either slug or term");
 			}

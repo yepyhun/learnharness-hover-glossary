@@ -12,15 +12,27 @@ import type {
 	PluginSurfaceProps,
 	PluginView,
 } from "learnharness-plugin-api";
-import { GLOSSARY_ICON_SVG, activate as activateFrontend } from "../src/main.ts";
-import { OVERVIEW_PAGE_SIZE, filterAndSortOverviewEntries } from "../src/overview-view.ts";
+import {
+	GLOSSARY_ICON_SVG,
+	activate as activateFrontend,
+	extractChatIdFromPathname,
+} from "../src/main.ts";
+import { openDetailSurface } from "../src/detail-surface.ts";
+import { OVERVIEW_PAGE_SIZE, filterAndSortOverviewEntries, mountOverviewView } from "../src/overview-view.ts";
 import {
 	GlossaryTooltipController,
 	TOOLTIP_COLD_DELAY_MS,
 	TOOLTIP_HOVER_BRIDGE_MS,
 	TOOLTIP_LOOKUP_DWELL_MS,
 } from "../src/tooltip.ts";
-import { MAX_QUICK_SUMMARY_LEN, type GlossaryEntry, type GlossaryIndexItem, type GlossaryUiLabels } from "../src/types.ts";
+import {
+	DEFAULT_GLOSSARY_LABELS,
+	MAX_QUICK_SUMMARY_LEN,
+	mergeGlossaryLabels,
+	type GlossaryEntry,
+	type GlossaryIndexItem,
+	type GlossaryUiLabels,
+} from "../src/types.ts";
 
 /** Exact LearnHarness host notification topic regex (`src/server/plugin-host.ts:109, 401`). */
 const HOST_NOTIFICATION_TOPIC_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
@@ -1666,5 +1678,451 @@ test("v1.2.0 D9 (W2): out-of-order refreshIndex responses never restore deleted 
 		);
 
 		dispose();
+	});
+});
+
+test("v1.3.0 Polish-1/Polish-3/MK-9: extractChatIdFromPathname, tooltip multi-sense switcher, dwell reset, mute target, +N overflow & title button", async () => {
+	// Polish-3: extractChatIdFromPathname excludes /chat/new & decodes safely
+	assert.equal(extractChatIdFromPathname("/chat/new"), undefined);
+	assert.equal(extractChatIdFromPathname("/chat/new?draft=1"), undefined);
+	assert.equal(extractChatIdFromPathname("/chat/chat%20alpha?tab=1"), "chat alpha");
+	assert.equal(extractChatIdFromPathname("/chat/%E0%A4%A"), "%E0%A4%A");
+	assert.equal(extractChatIdFromPathname("/plugins/concept-glossary/overview"), undefined);
+
+	await withDom(async () => {
+		const entries = new Map<string, GlossaryIndexItem>([
+			[
+				"vec-la",
+				{
+					slug: "vec-la",
+					term: "Vector",
+					senseLabel: "Linear algebra",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Ordered tuple with magnitude and direction.",
+					courseTags: ["Linear Algebra"],
+					chatIds: ["chat-la"],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-08-01T10:00:00.000Z",
+				},
+			],
+			[
+				"vec-eco",
+				{
+					slug: "vec-eco",
+					term: "Vector",
+					senseLabel: "Ecology",
+					kind: "process",
+					aliases: ["Disease vector"],
+					quickSummary: "Organism transmitting a pathogen between hosts.",
+					courseTags: ["Ecology"],
+					chatIds: ["chat-eco"],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-08-02T10:00:00.000Z",
+				},
+			],
+			[
+				"vec-muted",
+				{
+					slug: "vec-muted",
+					term: "Vector",
+					senseLabel: "Hidden",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Muted sense must be filtered out.",
+					courseTags: [],
+					chatIds: [],
+					muted: true,
+					lookupCount: 0,
+					updatedAt: "2026-08-03T10:00:00.000Z",
+				},
+			],
+			[
+				"vec-cs",
+				{
+					slug: "vec-cs",
+					term: "Vector",
+					senseLabel: "Data structures",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Resizable contiguous array.",
+					courseTags: ["CS"],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-08-04T10:00:00.000Z",
+				},
+			],
+			[
+				"vec-phys",
+				{
+					slug: "vec-phys",
+					term: "Vector",
+					senseLabel: "Physics",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Directed physical quantity.",
+					courseTags: ["Physics"],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-08-05T10:00:00.000Z",
+				},
+			],
+			[
+				"vec-gen",
+				{
+					slug: "vec-gen",
+					term: "Vector",
+					senseLabel: "Genetics",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "DNA carrier molecule.",
+					courseTags: ["Genetics"],
+					muted: false,
+					lookupCount: 0,
+					updatedAt: "2026-08-06T10:00:00.000Z",
+				},
+			],
+		]);
+
+		const lookedUp: string[] = [];
+		const mutedSlugs: string[] = [];
+		const openedDetail: Array<{ slug: string; candidates: string[] }> = [];
+
+		const tip = new GlossaryTooltipController({
+			getEntry: (s) => entries.get(s),
+			onMute: (s) => {
+				mutedSlugs.push(s);
+			},
+			onOpenDetail: (slug, candidates) => {
+				openedDetail.push({ slug, candidates });
+			},
+			onSustainedHover: (s) => {
+				lookedUp.push(s);
+			},
+			isFinePointer: () => true,
+		});
+
+		const span = document.createElement("span");
+		span.textContent = "Vector";
+		document.body.appendChild(span);
+
+		// Stale muted info.key rescued by active candidate list; muted candidate filtered out
+		tip.handleEnter(
+			{ element: span, key: "vec-muted", matchedText: "Vector", scope: "teaching:settled", inputType: "keyboard" },
+			["vec-muted", "vec-eco", "vec-la"],
+		);
+		const el = document.body.querySelector(".cg-tooltip") as HTMLElement;
+		assert.ok(el);
+		assert.equal(el.getAttribute("data-slug"), "vec-eco", "must open first active non-muted candidate");
+		const switcher = el.querySelector('[data-testid="tooltip-sense-switcher"]')!;
+		assert.ok(switcher);
+		assert.equal(switcher.querySelectorAll(".cg-sense-pill").length, 2, "muted sense must not render pill");
+
+		// MK-9: Dwell 450ms on vec-eco, then switch to vec-la -> must reset timer and credit ONLY vec-la!
+		await new Promise((r) => setTimeout(r, 450));
+		const laPill = switcher.querySelector('.cg-sense-pill[data-slug="vec-la"]') as HTMLButtonElement;
+		assert.ok(laPill);
+		laPill.click();
+		assert.equal(el.getAttribute("data-slug"), "vec-la", "in-place switch must update data-slug");
+
+		// Same-element re-entry while viewing vec-la must NOT snap back to vec-eco
+		tip.handleEnter(
+			{ element: span, key: "vec-eco", matchedText: "Vector", scope: "teaching:settled", inputType: "mouse" },
+			["vec-eco", "vec-la"],
+		);
+		assert.equal(el.getAttribute("data-slug"), "vec-la", "re-entry must preserve selected sense");
+
+		await new Promise((r) => setTimeout(r, 450));
+		assert.deepEqual(lookedUp, [], "MK-9: original vec-eco timer must have been cancelled on pill switch");
+		await new Promise((r) => setTimeout(r, 450));
+		assert.deepEqual(lookedUp, ["vec-la"], "MK-9: dwell must credit newly selected sense vec-la only");
+
+		// Title button sits inside <h4 class="cg-tooltip-title"> and opens Detail Surface on activeSlug
+		const titleEl = el.querySelector("h4.cg-tooltip-title")!;
+		assert.equal(titleEl.textContent, "Vector");
+		const titleBtn = titleEl.querySelector("button.cg-tooltip-title-btn") as HTMLButtonElement;
+		assert.ok(titleBtn);
+		titleBtn.click();
+		assert.equal(openedDetail.length, 1);
+		assert.equal(openedDetail[0]!.slug, "vec-la");
+		assert.deepEqual(openedDetail[0]!.candidates, ["vec-eco", "vec-la"]);
+		assert.equal(tip.isOpen, false);
+
+		// Re-open with 5 active senses -> 4 pills + "+1" overflow button opening Detail Surface
+		tip.handleEnter(
+			{ element: span, key: "vec-la", matchedText: "Vector", scope: "teaching:settled", inputType: "keyboard" },
+			["vec-la", "vec-eco", "vec-cs", "vec-phys", "vec-gen"],
+		);
+		const el2 = document.body.querySelector(".cg-tooltip") as HTMLElement;
+		const moreBtn = el2.querySelector('[data-action="more-senses"]') as HTMLButtonElement;
+		assert.ok(moreBtn);
+		assert.equal(moreBtn.textContent, "+1");
+		// Switch to vec-cs and click Mute -> MK-9: must mute vec-cs (activeSlug), NOT vec-la!
+		(el2.querySelector('.cg-sense-pill[data-slug="vec-cs"]') as HTMLButtonElement).click();
+		(el2.querySelector('[data-action="mute"]') as HTMLButtonElement).click();
+		assert.deepEqual(mutedSlugs, ["vec-cs"], "MK-9: Mute button must mute activeSlug");
+
+		// Re-open and click +1 overflow -> calls onOpenDetail
+		tip.handleEnter(
+			{ element: span, key: "vec-la", matchedText: "Vector", scope: "teaching:settled", inputType: "keyboard" },
+			["vec-la", "vec-eco", "vec-cs", "vec-phys", "vec-gen"],
+		);
+		(document.body.querySelector('[data-action="more-senses"]') as HTMLButtonElement).click();
+		assert.equal(openedDetail.length, 2);
+		assert.equal(openedDetail[1]!.candidates.length, 5);
+
+		tip.dispose();
+	});
+});
+
+test("v1.3.0 BLOCKER-4 & M-5: Detail Surface switcher (monotonic loadSeq + senseLabel edit), Overview sibling wiring & v1.2.0 locale.json compat", async () => {
+	// M-5: v1.2.0 locale.json missing 3 new keys merges cleanly with English defaults
+	const merged = mergeGlossaryLabels({
+		concept: "Term",
+		mute: "Hide",
+	});
+	assert.equal(merged.concept, "Term");
+	assert.equal(merged.mute, "Hide");
+	assert.equal(merged.otherMeanings, DEFAULT_GLOSSARY_LABELS.otherMeanings);
+	assert.equal(merged.senseLabelField, DEFAULT_GLOSSARY_LABELS.senseLabelField);
+	assert.equal(merged.senseDisambiguateHint, DEFAULT_GLOSSARY_LABELS.senseDisambiguateHint);
+
+	await withDom(async () => {
+		const fullEntries = new Map<string, GlossaryEntry>([
+			[
+				"vector",
+				{
+					slug: "vector",
+					term: "Vector",
+					senseLabel: "Linear algebra",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Ordered tuple with magnitude and direction.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-08-01T10:00:00.000Z",
+					updatedAt: "2026-08-01T10:00:00.000Z",
+				},
+			],
+			[
+				"vector-eco",
+				{
+					slug: "vector-eco",
+					term: "Vector",
+					senseLabel: "Ecology",
+					kind: "process",
+					aliases: ["Disease vector"],
+					quickSummary: "Organism transmitting a pathogen between hosts.",
+					processSteps: ["Acquire pathogen", "Transmit to host"],
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-08-02T10:00:00.000Z",
+					updatedAt: "2026-08-02T10:00:00.000Z",
+				},
+			],
+			[
+				"vector-cs",
+				{
+					slug: "vector-cs",
+					term: "Vector",
+					senseLabel: "Data structures",
+					kind: "concept",
+					aliases: [],
+					quickSummary: "Resizable contiguous array.",
+					detailsByCourse: [],
+					sources: [],
+					muted: false,
+					lookupCount: 0,
+					createdAt: "2026-08-03T10:00:00.000Z",
+					updatedAt: "2026-08-03T10:00:00.000Z",
+				},
+			],
+		]);
+		const indexItems: GlossaryIndexItem[] = Array.from(fullEntries.values()).map((e) => ({
+			slug: e.slug,
+			term: e.term,
+			senseLabel: e.senseLabel,
+			kind: e.kind,
+			aliases: e.aliases,
+			quickSummary: e.quickSummary,
+			courseTags: [],
+			chatIds: [],
+			muted: e.muted,
+			lookupCount: e.lookupCount,
+			updatedAt: e.updatedAt,
+		}));
+
+		// Overview search matches senseLabel
+		const filtered = filterAndSortOverviewEntries(indexItems, {
+			mode: "active",
+			search: "ecology",
+			courseTag: "all",
+		});
+		assert.deepEqual(filtered.map((e) => e.slug), ["vector-eco"]);
+
+		// Test Detail Surface monotonic loadSeq + senseLabel edit payload
+		const pendingGets: Array<{ slug: string; resolve: (val: { entry: GlossaryEntry | null }) => void }> = [];
+		const upsertPayloads: unknown[] = [];
+		let surfaceContainer: HTMLElement | null = null as HTMLElement | null;
+		let surfaceCleanup: (() => void) | undefined;
+
+		const mockCtx: PluginFrontendContext = {
+			manifest: { apiVersion: 1, id: "concept-glossary", name: "Hover Glossary", version: "1.3.0", minAppVersion: "0.8.0" },
+			signal: new AbortController().signal,
+			cleanup: () => undefined,
+			registerView: () => () => undefined,
+			registerAction: () => () => undefined,
+			placeAction: () => () => undefined,
+			refreshActions: () => undefined,
+			registerInlineDecorator: () => () => undefined,
+			refreshInlineDecorators: () => undefined,
+			registerSelectionAction: () => () => undefined,
+			ui: {
+				mountMarkdown: (el, p) => {
+					el.textContent = p.text;
+					return { update: () => undefined, dispose: () => undefined };
+				},
+				openSurface: (props) => {
+					surfaceContainer?.remove();
+					const hostEl = document.createElement("div");
+					surfaceContainer = hostEl;
+					document.body.appendChild(hostEl);
+					const ac = new AbortController();
+					const rawCleanup = typeof props.content === "function" ? props.content(hostEl, ac.signal) : undefined;
+					surfaceCleanup = typeof rawCleanup === "function" ? rawCleanup : undefined;
+					return {
+						update: () => undefined,
+						dispose: () => {
+							ac.abort();
+							surfaceCleanup?.();
+							hostEl.remove();
+						},
+					};
+				},
+			},
+			call: (async (op: string, input?: unknown) => {
+				if (op === "glossary.get") {
+					const slug = (input as { slug: string }).slug;
+					return await new Promise<{ entry: GlossaryEntry | null }>((resolve) => {
+						pendingGets.push({ slug, resolve });
+					});
+				}
+				if (op === "glossary.upsert") {
+					upsertPayloads.push(input);
+					const inp = input as { slug: string; term: string; senseLabel?: string; quickSummary: string };
+					const updated: GlossaryEntry = {
+						...fullEntries.get(inp.slug)!,
+						term: inp.term,
+						...(inp.senseLabel ? { senseLabel: inp.senseLabel } : { senseLabel: undefined }),
+						quickSummary: inp.quickSummary,
+					};
+					fullEntries.set(inp.slug, updated);
+					return { entry: updated };
+				}
+				return {};
+			}) as PluginFrontendContext["call"],
+			onNotification: () => () => undefined,
+			onAppEvent: () => () => undefined,
+			onResync: () => () => undefined,
+			app: {
+				pathname: () => "/plugins/concept-glossary/overview",
+				openSession: () => undefined,
+				openHome: () => undefined,
+				openView: () => undefined,
+				openSettings: () => undefined,
+				openSideChat: () => true,
+			},
+		};
+
+		const handle = openDetailSurface(mockCtx, {
+			slug: "vector",
+			candidateSlugs: ["vector", "vector-eco", "vector-cs"],
+			getIndexItem: (s) => indexItems.find((e) => e.slug === s),
+			recordLookup: () => undefined,
+		});
+
+		// Resolve initial load
+		assert.equal(pendingGets.length, 1);
+		pendingGets[0]!.resolve({ entry: fullEntries.get("vector")! });
+		await new Promise((r) => setTimeout(r, 10));
+
+		const surfaceSwitcher = surfaceContainer!.querySelector('[data-testid="surface-sense-switcher"]')!;
+		assert.ok(surfaceSwitcher, "Detail Surface must render sense switcher");
+		const pills = Array.from(surfaceSwitcher.querySelectorAll(".cg-sense-pill")) as HTMLButtonElement[];
+		assert.deepEqual(pills.map((p) => p.textContent), ["Linear algebra", "Ecology", "Data structures"]);
+
+		// Out-of-order monotonic loadSeq test: click vector-cs (#1) then immediately vector-eco (#2);
+		// resolve #2 (Ecology) FIRST, then stale #1 (Data structures) SECOND -> stale response MUST be ignored!
+		pills[2]!.click();
+		pills[1]!.click();
+		assert.equal(pendingGets.length, 3);
+		assert.equal(pendingGets[1]!.slug, "vector-cs");
+		assert.equal(pendingGets[2]!.slug, "vector-eco");
+
+		pendingGets[2]!.resolve({ entry: fullEntries.get("vector-eco")! });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(surfaceContainer!.querySelector(".cg-badge--sense")?.textContent, "Ecology");
+
+		pendingGets[1]!.resolve({ entry: fullEntries.get("vector-cs")! });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(
+			surfaceContainer!.querySelector(".cg-badge--sense")?.textContent,
+			"Ecology",
+			"stale out-of-order glossary.get response must be ignored by monotonic loadSeq",
+		);
+
+		// Now switch to vector, then switch back to vector-eco BEFORE vector resolves? CurrentEntry is vector-eco, so click vector (#3), then click Edit? Let's test Edit form senseLabel input!
+		(surfaceContainer!.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+		const senseInput = surfaceContainer!.querySelector('input[name="senseLabel"]') as HTMLInputElement;
+		assert.ok(senseInput, "Edit form must render senseLabel input");
+		assert.equal(senseInput.value, "Ecology");
+		senseInput.value = "Infectious ecology";
+		(surfaceContainer!.querySelector("form.cg-form") as HTMLFormElement).dispatchEvent(new Event("submit", { cancelable: true }));
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal((upsertPayloads[0] as { senseLabel?: string }).senseLabel, "Infectious ecology");
+		handle.dispose();
+
+		// BLOCKER-4: Overview row-open AND inline Edit both wire sibling candidateSlugs + getIndexItem
+		const ovContainer = document.createElement("div");
+		document.body.appendChild(ovContainer);
+		const ovAc = new AbortController();
+		const unmountOv = mountOverviewView(
+			{
+				ctx: mockCtx,
+				getSnapshot: () => ({ entries: indexItems }),
+				subscribe: () => () => undefined,
+				recordLookup: () => undefined,
+				refreshIndex: async () => undefined,
+				searchDebounceMs: 0,
+			},
+			ovContainer,
+			ovAc.signal,
+		);
+		assert.equal(ovContainer.querySelectorAll(".cg-badge--sense").length, 3, "Overview rows must render senseLabel badges");
+		// Click row open -> opens surface with switcher
+		const firstRowMain = ovContainer.querySelector('.cg-overview-row[data-slug="vector"] .cg-overview-row-main') as HTMLElement;
+		firstRowMain.click();
+		pendingGets[pendingGets.length - 1]!.resolve({ entry: fullEntries.get("vector")! });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(surfaceContainer!.querySelector('[data-testid="surface-sense-switcher"]'), "Overview row-open must show sibling sense switcher");
+
+		// Click inline Edit -> opens Edit form with senseLabel input, and Cancel returns to Detail view WITH switcher!
+		const firstRowEdit = ovContainer.querySelector('.cg-overview-row[data-slug="vector"] [data-action="edit"]') as HTMLButtonElement;
+		firstRowEdit.click();
+		pendingGets[pendingGets.length - 1]!.resolve({ entry: fullEntries.get("vector")! });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(surfaceContainer!.querySelector('input[name="senseLabel"]'), "Overview inline Edit must open senseLabel input");
+		const cancelBtn = Array.from(surfaceContainer!.querySelectorAll("button")).find((b) => b.textContent === "Cancel") as HTMLButtonElement;
+		cancelBtn.click();
+		assert.ok(surfaceContainer!.querySelector('[data-testid="surface-sense-switcher"]'), "Overview inline Edit must preserve sibling switcher");
+
+		unmountOv();
+		ovContainer.remove();
 	});
 });

@@ -9,9 +9,11 @@ export const GLOSSARY_STORE_VERSION = 1 as const;
 export const GLOSSARY_UPDATED_TOPIC = "glossary.updated";
 
 export const MAX_TERM_LEN = 120;
+export const MAX_SENSE_LABEL_LEN = 48;
 export const MAX_QUICK_SUMMARY_LEN = 180;
 export const MAX_LOCALE_LABEL_LEN = 120;
 export const MAX_DETAIL_MARKDOWN_LEN = 2000;
+export const MAX_DETAIL_NEAR_CAP_GUARD = 120;
 export const MAX_COURSE_TAG_LEN = 80;
 export const MAX_COURSE_DETAILS = 20;
 export const MAX_ALIASES = 16;
@@ -52,6 +54,7 @@ export interface GlossarySource {
 export interface GlossaryEntry {
 	slug: string;
 	term: string;
+	senseLabel?: string;
 	kind: GlossaryKind;
 	aliases: string[];
 	strictCase?: boolean;
@@ -82,11 +85,13 @@ export interface GlossaryStoreData {
 export interface GlossaryIndexItem {
 	slug: string;
 	term: string;
+	senseLabel?: string;
 	kind: GlossaryKind;
 	aliases: string[];
 	strictCase?: boolean;
 	quickSummary: string;
 	courseTags: string[];
+	chatIds?: string[];
 	muted: boolean;
 	lookupCount: number;
 	lastLookedUpAt?: string;
@@ -122,6 +127,9 @@ export interface GlossaryUiLabels {
 	openSourceChat: string;
 	openChat: string;
 	emptyState: string;
+	otherMeanings: string;
+	senseLabelField: string;
+	senseDisambiguateHint: string;
 }
 
 export const DEFAULT_GLOSSARY_LABELS: Readonly<GlossaryUiLabels> = Object.freeze({
@@ -153,6 +161,9 @@ export const DEFAULT_GLOSSARY_LABELS: Readonly<GlossaryUiLabels> = Object.freeze
 	openSourceChat: "Open source chat",
 	openChat: "Open chat",
 	emptyState: "No concepts yet. Study a session or add your first concept.",
+	otherMeanings: "Other meanings",
+	senseLabelField: "Sense / context label",
+	senseDisambiguateHint: "Optional short qualifier when a term has multiple meanings",
 });
 
 export interface GlossaryIndexResponse {
@@ -165,6 +176,7 @@ export interface GlossaryIndexResponse {
 export interface GlossaryUpsertInput {
 	slug?: string;
 	term: string;
+	senseLabel?: string;
 	kind?: GlossaryKind;
 	aliases?: string[];
 	strictCase?: boolean;
@@ -305,12 +317,72 @@ export function clampText(input: string, maxLen: number): string {
 	return `${cut.trimEnd()}\u2026`;
 }
 
-/** Clamp multiline Markdown text while preserving line breaks. */
+const CONTENT_STEM_TOKEN_RE = /[\p{L}\p{N}]{5,}/gu;
+const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+
+/**
+ * Language-agnostic content stem extractor (0 stopwords, 0 language tables):
+ * folds text, extracts Unicode letter/digit tokens >= 5 chars, takes first 5 code units,
+ * and excludes any stems present in excludeStems.
+ */
+export function extractContentStems(
+	text: string,
+	excludeStems?: ReadonlySet<string>,
+): Set<string> {
+	const stems = new Set<string>();
+	if (!text) return stems;
+	const folded = foldText(text);
+	CONTENT_STEM_TOKEN_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = CONTENT_STEM_TOKEN_RE.exec(folded)) !== null) {
+		const stem = match[0].slice(0, 5);
+		if (!excludeStems || !excludeStems.has(stem)) {
+			stems.add(stem);
+		}
+	}
+	return stems;
+}
+
+/** Shared pure pill-label formatter for Tooltip & Detail Surface multi-sense switchers. */
+export function formatSensePillLabel(
+	entry: Pick<GlossaryIndexItem, "term" | "senseLabel" | "courseTags">,
+	primaryTerm: string,
+	index: number,
+): string {
+	const senseLabel = entry.senseLabel?.trim();
+	if (senseLabel) return senseLabel;
+	if (primaryTerm && foldText(entry.term) !== foldText(primaryTerm)) {
+		return entry.term;
+	}
+	for (const tag of entry.courseTags) {
+		const trimmed = tag.trim();
+		if (!trimmed) continue;
+		if (!GENERIC_COURSE_TAGS_FOLDED.has(foldText(trimmed))) {
+			return trimmed;
+		}
+	}
+	return `#${index + 1}`;
+}
+
+/** Clamp multiline Markdown text at newline/word boundary within final 20% while preserving line breaks. */
 export function clampMarkdown(input: string, maxLen: number): string {
 	const cleaned = input.replace(/\r\n/g, "\n").trim();
 	if (cleaned.length <= maxLen) return cleaned;
 	if (maxLen <= 1) return cleaned.slice(0, maxLen);
-	return `${cleaned.slice(0, maxLen - 1).trimEnd()}\u2026`;
+	const slice = cleaned.slice(0, maxLen - 1);
+	let cut = slice;
+	if (!/\s/.test(cleaned[maxLen - 1]!)) {
+		const snapFloor = Math.floor(maxLen * 0.8);
+		const lastBreak = Math.max(
+			slice.lastIndexOf("\n"),
+			slice.lastIndexOf(" "),
+			slice.lastIndexOf("\t"),
+		);
+		if (lastBreak >= snapFloor) {
+			cut = slice.slice(0, lastBreak);
+		}
+	}
+	return `${cut.trimEnd()}\u2026`;
 }
 
 /** Deterministic 16-hex-char (64-bit) FNV-1a hash (pure JS, browser + Node identical). */
@@ -358,6 +430,7 @@ export function entryEditFingerprint(
 	entry: Pick<
 		GlossaryEntry,
 		| "term"
+		| "senseLabel"
 		| "kind"
 		| "aliases"
 		| "strictCase"
@@ -371,6 +444,7 @@ export function entryEditFingerprint(
 ): string {
 	const canonical = JSON.stringify({
 		term: entry.term,
+		senseLabel: entry.senseLabel ?? null,
 		kind: entry.kind,
 		aliases: entry.aliases,
 		strictCase: entry.strictCase ?? null,
@@ -439,15 +513,30 @@ export function extractCourseTags(entry: Pick<GlossaryEntry, "detailsByCourse" |
 	return tags;
 }
 
+export function extractChatIds(entry: Pick<GlossaryEntry, "sources">): string[] {
+	const seen = new Set<string>();
+	const chatIds: string[] = [];
+	for (const s of entry.sources) {
+		const id = typeof s.chatId === "string" ? s.chatId.trim() : "";
+		if (id && !seen.has(id)) {
+			seen.add(id);
+			chatIds.push(id);
+		}
+	}
+	return chatIds;
+}
+
 export function toIndexItem(entry: GlossaryEntry): GlossaryIndexItem {
 	return {
 		slug: entry.slug,
 		term: entry.term,
+		...(entry.senseLabel ? { senseLabel: entry.senseLabel } : {}),
 		kind: entry.kind,
 		aliases: [...entry.aliases],
 		...(entry.strictCase !== undefined ? { strictCase: entry.strictCase } : {}),
 		quickSummary: entry.quickSummary,
 		courseTags: extractCourseTags(entry),
+		chatIds: extractChatIds(entry),
 		muted: entry.muted,
 		lookupCount: entry.lookupCount,
 		...(entry.lastLookedUpAt !== undefined ? { lastLookedUpAt: entry.lastLookedUpAt } : {}),

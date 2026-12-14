@@ -23,10 +23,12 @@ import {
 	MAX_COURSE_DETAILS,
 	MAX_COURSE_TAG_LEN,
 	MAX_DETAIL_MARKDOWN_LEN,
+	MAX_DETAIL_NEAR_CAP_GUARD,
 	MAX_EXCERPT_LEN,
 	MAX_LOCALE_LABEL_LEN,
 	MAX_PROCESS_STEPS,
 	MAX_QUICK_SUMMARY_LEN,
+	MAX_SENSE_LABEL_LEN,
 	MAX_SLUG_LEN,
 	MAX_SOURCES,
 	MAX_STEP_LEN,
@@ -35,6 +37,8 @@ import {
 	clampText,
 	disambiguateSlug,
 	entryEditFingerprint,
+	extractContentStems,
+	extractCourseTags,
 	foldText,
 	hasPolarityEdgeSign,
 	isForbiddenKey,
@@ -64,6 +68,153 @@ const MAX_JSON_DEPTH = 24;
 const VALID_SUMMARY_ORIGINS: ReadonlySet<string> = new Set(["seed", "llm", "user"]);
 const CROSS_DEDUP_MIN_FOLDED_LEN = 5;
 const SUBPHASE_SHORT_MARKER_RE = /^(?:[a-z0-9]{1,2}|iii)$/i;
+const PARAPHRASE_CONTAINMENT_THRESHOLD = 0.72;
+const PARAPHRASE_MIN_INCOMING_STEMS = 6;
+const UNICODE_ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
+
+function normalizeSenseLabel(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = clampText(raw, MAX_SENSE_LABEL_LEN);
+	return cleaned || undefined;
+}
+
+export function foldSenseLabel(label: string): string {
+	return foldText(label).replace(/[\s-]+/g, " ").trim();
+}
+
+function countSharedStems(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+	const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+	let count = 0;
+	for (const stem of smaller) {
+		if (larger.has(stem)) count++;
+	}
+	return count;
+}
+
+function extractSummaryStems(
+	summary: string,
+	aliases: readonly string[],
+	excludeStems: ReadonlySet<string>,
+): Set<string> {
+	return extractContentStems(`${summary} ${aliases.join(" ")}`, excludeStems);
+}
+
+function containsFoldedPhrase(haystack: string, needleLabel: string): boolean {
+	const needle = foldSenseLabel(needleLabel);
+	if (!needle) return false;
+	const hay = foldText(haystack).replace(/[\s-]+/g, " ");
+	let from = 0;
+	while (from <= hay.length - needle.length) {
+		const idx = hay.indexOf(needle, from);
+		if (idx < 0) return false;
+		const leftOk = idx === 0 || !UNICODE_ALNUM_CHAR_RE.test(hay[idx - 1]!);
+		const afterIdx = idx + needle.length;
+		const rightOk =
+			afterIdx >= hay.length ||
+			!UNICODE_ALNUM_CHAR_RE.test(hay[afterIdx]!) ||
+			needle.length >= 5;
+		if (leftOk && rightOk) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
+function hasStructuralConflict(
+	existing: GlossaryEntry,
+	incomingKind: GlossaryKind | undefined,
+	incomingSteps: readonly string[] | undefined,
+): boolean {
+	if (incomingKind !== undefined && existing.kind !== incomingKind) {
+		return true;
+	}
+	const existingHasSteps = Boolean(existing.processSteps && existing.processSteps.length > 0);
+	const incomingHasSteps = Boolean(incomingSteps && incomingSteps.length > 0);
+	if (existingHasSteps && incomingHasSteps) {
+		const existingStepStems = extractContentStems(existing.processSteps!.join(" "));
+		const incomingStepStems = extractContentStems(incomingSteps!.join(" "));
+		if (
+			existingStepStems.size > 0 &&
+			incomingStepStems.size > 0 &&
+			countSharedStems(existingStepStems, incomingStepStems) === 0
+		) {
+			return true;
+		}
+	}
+	if (existing.kind === "concept" && !existingHasSteps && incomingHasSteps) {
+		return true;
+	}
+	return false;
+}
+
+function areSensesCompatible(
+	existing: GlossaryEntry,
+	incoming: GlossaryUpsertInput,
+	incomingOrigin: GlossarySummaryOrigin,
+	incomingSenseLabel: string | undefined,
+	incomingSteps: readonly string[] | undefined,
+): boolean {
+	// Rule 1: Both have senseLabel -> compatible iff folded labels match
+	if (existing.senseLabel && incomingSenseLabel) {
+		return foldSenseLabel(existing.senseLabel) === foldSenseLabel(incomingSenseLabel);
+	}
+
+	const termExclude = extractContentStems(`${existing.term} ${incoming.term}`);
+	const existingSummaryStems = extractSummaryStems(existing.quickSummary, existing.aliases, termExclude);
+	const incomingSummaryStems = extractSummaryStems(incoming.quickSummary, incoming.aliases ?? [], termExclude);
+	const sharedSummaryStems = countSharedStems(existingSummaryStems, incomingSummaryStems);
+	const incomingChatId = incoming.source?.chatId?.trim();
+	const sameChat = Boolean(incomingChatId && existing.sources.some((s) => s.chatId === incomingChatId));
+
+	// Rule 2: incoming.senseLabel set, existing.senseLabel absent
+	if (incomingSenseLabel && !existing.senseLabel) {
+		if (existing.summaryOrigin === "seed") return true;
+		const existingBody = [
+			existing.term,
+			...existing.aliases,
+			existing.quickSummary,
+			...existing.detailsByCourse.map((d) => d.markdown),
+		].join(" ");
+		if (containsFoldedPhrase(existingBody, incomingSenseLabel)) return true;
+		const existingCourseTagsText = extractCourseTags(existing).join(" ");
+		if (sharedSummaryStems >= 1 && containsFoldedPhrase(existingCourseTagsText, incomingSenseLabel)) {
+			return true;
+		}
+		if (sameChat && sharedSummaryStems >= 1) return true;
+		if (sharedSummaryStems >= 2 && !hasStructuralConflict(existing, incoming.kind, incomingSteps)) {
+			return true;
+		}
+		return false;
+	}
+
+	// Rule 3: existing.senseLabel set, incoming.senseLabel absent
+	if (existing.senseLabel && !incomingSenseLabel) {
+		if (existing.summaryOrigin === "seed") return true;
+		if (sameChat) return true;
+		const incomingText = [
+			incoming.quickSummary,
+			incoming.detail ?? "",
+			...(incoming.aliases ?? []),
+		].join(" ");
+		if (containsFoldedPhrase(incomingText, existing.senseLabel)) return true;
+		if (sharedSummaryStems >= 1) return true;
+		return false;
+	}
+
+	// Rule 4: Neither has senseLabel -> high-precision 4-signal structural fallback guard
+	if (
+		existing.summaryOrigin !== "seed" &&
+		incomingOrigin !== "seed" &&
+		Boolean(incomingChatId) &&
+		!sameChat &&
+		existingSummaryStems.size >= 4 &&
+		incomingSummaryStems.size >= 4 &&
+		sharedSummaryStems === 0 &&
+		hasStructuralConflict(existing, incoming.kind, incomingSteps)
+	) {
+		return false;
+	}
+	return true;
+}
 
 function safeSlug(term: string): string | null {
 	try {
@@ -390,18 +541,41 @@ function normalizeSources(raw: unknown, fallbackNow: string): GlossarySource[] {
 			? item.addedAt
 			: fallbackNow;
 		const dedupeKey = `${chatId}\u0000${messageId ?? ""}`;
-		seen.set(dedupeKey, {
-			chatId,
-			...(messageId ? { messageId } : {}),
-			...(chatTitle ? { chatTitle } : {}),
-			...(courseTag ? { courseTag } : {}),
-			...(excerpt ? { excerpt } : {}),
-			addedAt,
-		});
+		const prev = seen.get(dedupeKey);
+		if (!prev || Date.parse(addedAt) >= Date.parse(prev.addedAt)) {
+			seen.set(dedupeKey, {
+				chatId,
+				...(messageId ? { messageId } : {}),
+				...(chatTitle ? { chatTitle } : {}),
+				...(courseTag ? { courseTag } : {}),
+				...(excerpt ? { excerpt } : {}),
+				addedAt,
+			});
+		}
 	}
-	return Array.from(seen.values())
-		.sort((a, b) => Date.parse(b.addedAt) - Date.parse(a.addedAt))
-		.slice(0, MAX_SOURCES);
+	const sorted = Array.from(seen.values()).sort(
+		(a, b) => Date.parse(b.addedAt) - Date.parse(a.addedAt),
+	);
+	if (sorted.length <= MAX_SOURCES) return sorted;
+
+	// Pass 1: preserve newest source per distinct chatId (up to MAX_SOURCES)
+	const selected: GlossarySource[] = [];
+	const selectedIndices = new Set<number>();
+	const seenChats = new Set<string>();
+	for (let i = 0; i < sorted.length && selected.length < MAX_SOURCES; i++) {
+		const src = sorted[i]!;
+		if (!seenChats.has(src.chatId)) {
+			seenChats.add(src.chatId);
+			selected.push(src);
+			selectedIndices.add(i);
+		}
+	}
+	// Pass 2: fill remaining slots with newest remaining sources
+	for (let i = 0; i < sorted.length && selected.length < MAX_SOURCES; i++) {
+		if (selectedIndices.has(i)) continue;
+		selected.push(sorted[i]!);
+	}
+	return selected.sort((a, b) => Date.parse(b.addedAt) - Date.parse(a.addedAt));
 }
 
 function normalizePersistedEntry(rawSlug: string, raw: unknown): GlossaryEntry | null {
@@ -413,6 +587,7 @@ function normalizePersistedEntry(rawSlug: string, raw: unknown): GlossaryEntry |
 
 	const term = clampText(raw.term, MAX_TERM_LEN);
 	if (!term) return null;
+	const senseLabel = normalizeSenseLabel(raw.senseLabel);
 	const nowIso = new Date().toISOString();
 	const createdAt = typeof raw.createdAt === "string" && !Number.isNaN(Date.parse(raw.createdAt))
 		? raw.createdAt
@@ -449,6 +624,7 @@ function normalizePersistedEntry(rawSlug: string, raw: unknown): GlossaryEntry |
 	return {
 		slug: rawSlug,
 		term,
+		...(senseLabel ? { senseLabel } : {}),
 		kind,
 		aliases,
 		...(typeof raw.strictCase === "boolean" ? { strictCase: raw.strictCase } : {}),
@@ -717,6 +893,17 @@ export class GlossaryStore {
 		return wm;
 	}
 
+	/** Strictly read-only canonical term family lookup (backed by areCanonicalTermsCompatible). */
+	findByCanonicalTerm(term: string, strictCase?: boolean): GlossaryEntry[] {
+		if (typeof term !== "string" || !term.trim()) return [];
+		this.syncFromDisk({ failClosed: false });
+		const trimmed = term.replace(/\s+/g, " ").trim();
+		return Object.values(this.data.entries)
+			.filter((entry) => areCanonicalTermsCompatible(entry, trimmed, strictCase))
+			.sort((a, b) => a.slug.localeCompare(b.slug))
+			.map(cloneEntry);
+	}
+
 	/** Strictly read-only entry lookup by slug. Never mutates lookupCount. */
 	get(slug: string): GlossaryEntry | null {
 		if (typeof slug !== "string" || !slug || isForbiddenKey(slug)) return null;
@@ -831,31 +1018,31 @@ export class GlossaryStore {
 		}
 	}
 
-	private resolveExistingEntry(
+	private allocateFreshDisambiguatedSlug(baseSlug: string, identityKey: string): string {
+		for (let attempt = 1; ; attempt++) {
+			const suffix = attempt === 1 ? "" : `-${attempt}`;
+			const candidateSlug = disambiguateSlug(baseSlug, identityKey, suffix);
+			if (!this.data.entries[candidateSlug]) {
+				return candidateSlug;
+			}
+		}
+	}
+
+	private resolveExistingEntryTier2(
 		incomingSlug: string,
 		rawTermTrimmed: string,
 		incomingAliases: readonly string[],
-		incomingStrictCase?: boolean,
+		incomingStrictCase: boolean | undefined,
+		input: GlossaryUpsertInput,
+		incomingOrigin: GlossarySummaryOrigin,
+		incomingSenseLabel: string | undefined,
+		incomingSteps: readonly string[] | undefined,
 	): { entry: GlossaryEntry; crossMatched: boolean } | null {
-		const entries = Object.values(this.data.entries);
-
-		// Tier 1: legacy / renamed / disambiguated canonical slug match with strict identity compatibility
-		const legacyMatches = entries.filter(
-			(entry) =>
-				safeSlug(entry.term) === incomingSlug &&
-				areCanonicalTermsCompatible(entry, rawTermTrimmed, incomingStrictCase),
-		);
-		if (legacyMatches.length === 1) {
-			return { entry: legacyMatches[0]!, crossMatched: true };
-		}
-		if (legacyMatches.length > 1) {
-			return null;
-		}
-
-		// Tier 2: safe bidirectional canonical<->alias match with 3-surface, strictCase, sub-phase, and conflict guards
+		// Tier 2: safe bidirectional canonical<->alias match with 3-surface, strictCase, sub-phase, conflict, and sense guards
 		if (incomingStrictCase === true || !isSafeCrossSurface(rawTermTrimmed)) {
 			return null;
 		}
+		const entries = Object.values(this.data.entries);
 
 		// Direction 2a: existing entry aliases contain incoming canonical slug
 		const matches2a = entries.filter(
@@ -863,7 +1050,8 @@ export class GlossaryStore {
 				entry.strictCase !== true &&
 				isSafeCrossSurface(entry.term) &&
 				!isSubPhaseOrComponent(entry.term, rawTermTrimmed) &&
-				entry.aliases.some((alias) => isSafeCrossSurface(alias) && safeSlug(alias) === incomingSlug),
+				entry.aliases.some((alias) => isSafeCrossSurface(alias) && safeSlug(alias) === incomingSlug) &&
+				areSensesCompatible(entry, input, incomingOrigin, incomingSenseLabel, incomingSteps),
 		);
 
 		// Direction 2b: incoming safe aliases match existing canonical slug (always checked to guard 2a vs 2b conflicts)
@@ -882,7 +1070,8 @@ export class GlossaryStore {
 						return (
 							entrySlug !== null &&
 							safeIncomingAliasSlugs.has(entrySlug) &&
-							!isSubPhaseOrComponent(entry.term, rawTermTrimmed)
+							!isSubPhaseOrComponent(entry.term, rawTermTrimmed) &&
+							areSensesCompatible(entry, input, incomingOrigin, incomingSenseLabel, incomingSteps)
 						);
 					})
 				: [];
@@ -945,6 +1134,12 @@ export class GlossaryStore {
 			}
 		}
 
+		if (input.senseLabel !== undefined && typeof input.senseLabel !== "string") {
+			throw new Error("senseLabel must be a string");
+		}
+		const incomingSenseLabel = normalizeSenseLabel(input.senseLabel);
+		const rawSteps = input.processSteps ?? input.steps;
+		const incomingSteps = rawSteps !== undefined ? normalizeProcessSteps(rawSteps) : undefined;
 		const incomingAliases = input.aliases ?? [];
 		let existing: GlossaryEntry | undefined;
 		let crossMatched = false;
@@ -952,50 +1147,136 @@ export class GlossaryStore {
 			existing = this.data.entries[slug];
 		} else {
 			const baseSlug = slug;
-			const direct = this.data.entries[baseSlug];
-			if (direct) {
-				if (areCanonicalTermsCompatible(direct, rawTermTrimmed, input.strictCase)) {
-					existing = direct;
-				} else {
-					const identityKey = canonicalIdentityKey(rawTermTrimmed, input.strictCase);
-					const disambigSlug = disambiguateSlug(baseSlug, identityKey);
-					const disambigEntry = this.data.entries[disambigSlug];
-					if (disambigEntry && areCanonicalTermsCompatible(disambigEntry, rawTermTrimmed, input.strictCase)) {
-						existing = disambigEntry;
-						slug = disambigSlug;
-					} else {
-						const resolved = !input.replaceCollections
-							? this.resolveExistingEntry(baseSlug, rawTermTrimmed, incomingAliases, input.strictCase)
-							: null;
-						if (resolved) {
-							existing = resolved.entry;
-							slug = resolved.entry.slug;
-							crossMatched = resolved.crossMatched;
-						} else {
-							for (let attempt = 1; ; attempt++) {
-								const suffix = attempt === 1 ? "" : `-${attempt}`;
-								const candidateSlug = disambiguateSlug(baseSlug, identityKey, suffix);
-								const occupant = this.data.entries[candidateSlug];
-								if (!occupant) {
-									slug = candidateSlug;
-									existing = undefined;
-									break;
-								}
-								if (areCanonicalTermsCompatible(occupant, rawTermTrimmed, input.strictCase)) {
-									slug = candidateSlug;
-									existing = occupant;
-									break;
-								}
-							}
-						}
-					}
+			const senseFamily = Object.values(this.data.entries)
+				.filter((entry) => areCanonicalTermsCompatible(entry, rawTermTrimmed, input.strictCase))
+				.sort((a, b) => a.slug.localeCompare(b.slug));
+
+			const buildSenseHint = (): string => {
+				const parts: string[] = [];
+				if (typeof input.courseTag === "string" && input.courseTag.trim()) {
+					parts.push(foldText(input.courseTag.trim()));
 				}
-			} else if (!input.replaceCollections) {
-				const resolved = this.resolveExistingEntry(baseSlug, rawTermTrimmed, incomingAliases, input.strictCase);
+				if (typeof input.source?.chatId === "string" && input.source.chatId.trim()) {
+					parts.push(input.source.chatId.trim());
+				}
+				const topStems = Array.from(
+					extractSummaryStems(input.quickSummary, incomingAliases, extractContentStems(rawTermTrimmed)),
+				)
+					.sort()
+					.slice(0, 4);
+				if (topStems.length > 0) parts.push(topStems.join("-"));
+				return parts.join("|") || "alt";
+			};
+
+			if (senseFamily.length === 0) {
+				// Case 0: no canonical family member yet -> try sense-gated Tier 2 alias dedup, else check baseSlug collision
+				const resolved = !input.replaceCollections
+					? this.resolveExistingEntryTier2(
+							baseSlug,
+							rawTermTrimmed,
+							incomingAliases,
+							input.strictCase,
+							input,
+							incomingOrigin,
+							incomingSenseLabel,
+							incomingSteps,
+						)
+					: null;
 				if (resolved) {
 					existing = resolved.entry;
 					slug = resolved.entry.slug;
 					crossMatched = resolved.crossMatched;
+				} else if (this.data.entries[baseSlug]) {
+					// Incompatible occupant at baseSlug (e.g. CO vs Co, or renamed Meiosis at mitosis)
+					slug = this.allocateFreshDisambiguatedSlug(
+						baseSlug,
+						canonicalIdentityKey(rawTermTrimmed, input.strictCase),
+					);
+				} else {
+					slug = baseSlug;
+				}
+			} else if (incomingSenseLabel) {
+				// Case 1: incoming has explicit senseLabel
+				const incomingFoldedSense = foldSenseLabel(incomingSenseLabel);
+				const exactSenseMatch = senseFamily.find(
+					(entry) => entry.senseLabel && foldSenseLabel(entry.senseLabel) === incomingFoldedSense,
+				);
+				if (exactSenseMatch) {
+					existing = exactSenseMatch;
+					slug = exactSenseMatch.slug;
+				} else {
+					const unlabeledCompatible = senseFamily.filter(
+						(entry) =>
+							!entry.senseLabel &&
+							areSensesCompatible(entry, input, incomingOrigin, incomingSenseLabel, incomingSteps),
+					);
+					if (unlabeledCompatible.length === 1) {
+						existing = unlabeledCompatible[0]!;
+						slug = existing.slug;
+					} else {
+						const identityKey = `${canonicalIdentityKey(rawTermTrimmed, input.strictCase)}::${incomingFoldedSense}`;
+						slug = this.allocateFreshDisambiguatedSlug(baseSlug, identityKey);
+						existing = undefined;
+					}
+				}
+			} else if (senseFamily.length === 1) {
+				// Case 2: incoming has no senseLabel, single canonical member
+				const sole = senseFamily[0]!;
+				if (
+					input.replaceCollections ||
+					areSensesCompatible(sole, input, incomingOrigin, incomingSenseLabel, incomingSteps)
+				) {
+					existing = sole;
+					slug = sole.slug;
+				} else {
+					const identityKey = `${canonicalIdentityKey(rawTermTrimmed, input.strictCase)}::sense::${buildSenseHint()}`;
+					slug = this.allocateFreshDisambiguatedSlug(baseSlug, identityKey);
+					existing = undefined;
+				}
+			} else {
+				// Case 3: incoming has no senseLabel, >= 2 senses already exist
+				const incomingChatId = input.source?.chatId?.trim();
+				const chatMatches = incomingChatId
+					? senseFamily.filter((entry) => entry.sources.some((s) => s.chatId === incomingChatId))
+					: [];
+				if (chatMatches.length === 1) {
+					existing = chatMatches[0]!;
+					slug = existing.slug;
+				} else {
+					const incomingText = [
+						input.quickSummary,
+						input.detail ?? "",
+						...incomingAliases,
+					].join(" ");
+					const labelMatches = senseFamily.filter(
+						(entry) => entry.senseLabel && containsFoldedPhrase(incomingText, entry.senseLabel),
+					);
+					if (labelMatches.length === 1) {
+						existing = labelMatches[0]!;
+						slug = existing.slug;
+					} else {
+						const termExclude = extractContentStems(rawTermTrimmed);
+						const incStems = extractSummaryStems(input.quickSummary, incomingAliases, termExclude);
+						const scored = senseFamily
+							.map((entry) => ({
+								entry,
+								score: countSharedStems(
+									extractSummaryStems(entry.quickSummary, entry.aliases, termExclude),
+									incStems,
+								),
+							}))
+							.sort((a, b) => b.score - a.score || a.entry.slug.localeCompare(b.entry.slug));
+						const top = scored[0]!;
+						const second = scored[1]!;
+						if (top.score >= 2 && (second.score === 0 || top.score >= second.score * 2)) {
+							existing = top.entry;
+							slug = top.entry.slug;
+						} else {
+							const identityKey = `${canonicalIdentityKey(rawTermTrimmed, input.strictCase)}::sense::${buildSenseHint()}`;
+							slug = this.allocateFreshDisambiguatedSlug(baseSlug, identityKey);
+							existing = undefined;
+						}
+					}
 				}
 			}
 		}
@@ -1045,13 +1326,16 @@ export class GlossaryStore {
 				)
 			: normalizeAliases(incomingAliases, finalTerm);
 
-		const rawSteps = input.processSteps ?? input.steps;
 		let processSteps: string[] | undefined;
 		if (rawSteps !== undefined) {
-			processSteps = normalizeProcessSteps(rawSteps);
+			processSteps = incomingSteps;
 		} else if (existing && !input.replaceCollections) {
 			processSteps = existing.processSteps ? [...existing.processSteps] : undefined;
 		}
+
+		const nextSenseLabel = input.replaceCollections
+			? incomingSenseLabel
+			: (existing?.senseLabel ?? incomingSenseLabel);
 
 		const kind: GlossaryKind =
 			input.kind === "process" || input.kind === "concept"
@@ -1088,8 +1372,24 @@ export class GlossaryStore {
 				} else if (incomingMd.includes(prevDetail.markdown)) {
 					detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: incomingMd, updatedAt: nowIso });
 				} else {
-					const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
-					detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
+					let skipAppend = false;
+					if (incomingOrigin !== "user") {
+						if (prevDetail.markdown.length >= MAX_DETAIL_MARKDOWN_LEN - MAX_DETAIL_NEAR_CAP_GUARD) {
+							skipAppend = true;
+						} else {
+							const incomingStems = extractContentStems(incomingMd);
+							if (incomingStems.size >= PARAPHRASE_MIN_INCOMING_STEMS) {
+								const prevStems = extractContentStems(prevDetail.markdown);
+								if (countSharedStems(incomingStems, prevStems) / incomingStems.size >= PARAPHRASE_CONTAINMENT_THRESHOLD) {
+									skipAppend = true;
+								}
+							}
+						}
+					}
+					if (!skipAppend) {
+						const combined = clampMarkdown(`${prevDetail.markdown}\n\n${incomingMd}`, MAX_DETAIL_MARKDOWN_LEN);
+						detailsMap.set(key, { courseTag: prevDetail.courseTag, markdown: combined, updatedAt: nowIso });
+					}
 				}
 			} else {
 				detailsMap.set(key, { courseTag: tag, markdown: incomingMd, updatedAt: nowIso });
@@ -1112,6 +1412,7 @@ export class GlossaryStore {
 		const entry: GlossaryEntry = {
 			slug,
 			term: finalTerm,
+			...(nextSenseLabel ? { senseLabel: nextSenseLabel } : {}),
 			kind,
 			aliases: mergedAliases,
 			...(strictCase !== undefined ? { strictCase } : {}),

@@ -2,8 +2,8 @@
 
 **Language-agnostic inline concept highlighting, instant hover definitions, rich detail drawers, direct side-chat jump, automatic background extraction, and lookup analytics — engineered with zero runtime dependencies.**
 
-[![Version](https://img.shields.io/badge/version-v1.2.0-blue)](./manifest.json)
-[![Tests](https://img.shields.io/badge/tests-87%20passing-brightgreen)](./tests)
+[![Version](https://img.shields.io/badge/version-v1.3.0-blue)](./manifest.json)
+[![Tests](https://img.shields.io/badge/tests-99%20passing-brightgreen)](./tests)
 [![Dependencies](https://img.shields.io/badge/runtime%20deps-0-success)](./package.json)
 [![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.8.0%2B-purple)](https://github.com/amosblomqvist/learnharness)
 [![License](https://img.shields.io/badge/license-MPL--2.0-orange)](./LICENSE)
@@ -35,11 +35,12 @@ Dense technical and scientific study sessions introduce dozens of acronyms, path
 | **Language-Agnostic Matcher** | Highlights canonical terms, aliases, codes & inflections | 2-pass Dual Trie (`O(N)`, `< 1ms/msg`), `O(K log K)` segment tree for dense matches (`> 64`), 0 language regexes |
 | **Spoiler-Safe Scopes** | Suppresses highlights during active prompts | Matches `teaching:settled` & `practice:settled`; returns zero spans in `*:prompt` |
 | **Chunked Background Extraction** | Extracts concepts & processes from chats & side-chats | 3-stage pipeline, watermarked `12,000`-char delta batches (up to 6/run, 3 chunks/oversized turn) |
-| **Lossless Detail Merge & Dedup** | Keeps growing course notes & prevents duplicate entries | Monotonic `summaryOrigin` (`seed` < `llm` < `user`), safe 2-tier dedup, lossless paragraph merge |
+| **Multi-Sense Polysemy & Switcher (`v1.3.0`)** | Disambiguates homonyms & colliding aliases per chat | Optional `senseLabel`, multi-hit Trie + 6-level context ranker (`chatId` -> `courseTags` -> canonical -> strict -> recency -> slug), inline tooltip & drawer pill switchers |
+| **Lossless Detail Merge & Bloat Guard** | Keeps growing course notes & prevents duplicate/Frankenstein merges | Monotonic `summaryOrigin` (`seed` < `llm` < `user`), 4-rule sense compatibility, chat-diverse sources, paraphrase & near-cap bloat guards |
 | **Crash-Safe Storage & Concurrency** | Protects user glossary data against crashes & races | Atomic writes + `.bak` auto-recovery, corrupt quarantine, optimistic concurrency (`expectedUpdatedAt` + 64-bit fingerprint) |
 | **Silent Lookup Analytics** | Tracks which terms you keep looking up | Sustained hover (`>= 800ms`), `30-min` per-slug cooldown, no mid-hover re-renders, `"Most looked up"` filter (`>= 3`) |
-| **Native Agent Tools** | Lets LearnHarness agents read & update the glossary | Registers `glossary_upsert`, `glossary_search`, `glossary_mute` for `teacher`, `prober`, and `practice` |
-| **Zero-Rebuild i18n** | Customizes all 28 UI labels via JSON | `<plugin-data-dir>/locale.json` with fail-closed fallback to English defaults |
+| **Native Agent Tools** | Lets LearnHarness agents read & update the glossary | Registers `glossary_upsert`, `glossary_search`, `glossary_mute` (sense-aware & ambiguity-safe) for `teacher`, `prober`, and `practice` |
+| **Zero-Rebuild i18n** | Customizes all 31 UI labels via JSON | `<plugin-data-dir>/locale.json` with fail-closed fallback to English defaults |
 
 ---
 
@@ -62,31 +63,31 @@ flowchart LR
 
 ---
 
-## Key Features (`v1.2.0`)
+## Key Features (`v1.3.0`)
 
-### 1. Inline Concept Highlights, Hover Previews & Detail Drawers
-- **Hover Tooltip:** Displays a standalone canonical hover essence (targeting `<= 140` chars on regular terms, up to `180` chars when expanding acronyms/abbreviations) in a clean `320px` auto-height popover with a 6-line clamp. States what the term physically or functionally is and its core role without circular tautologies.
+### 1. Inline Concept Highlights, Multi-Sense Hover Previews & Detail Drawers
+- **Hover Tooltip & Multi-Sense Switcher (`v1.3.0`):** Displays a standalone canonical hover essence (targeting `<= 140` chars on regular terms, up to `180` chars when expanding acronyms/abbreviations) in a clean `320px` auto-height popover with a 6-line clamp. When multiple senses or colliding aliases share a surface term, a compact pill switcher lets you flip between meanings in place (resetting dwell timers and scoping Mute/Ask actions to the selected sense), and clicking the tooltip title or `+N` overflow jumps straight into the Detail Drawer.
 - **Direct Side-Chat Jump & Quick Mute:** Every tooltip footer offers a 1-click **`Ask about it`** button (attaching the quoted term to an empty side-chat composer on `/chat/*` routes) and **`Mute`** to hide terms you already know.
-- **Click Detail Drawer:** Clicking any underlined term opens the full Detail Drawer separating:
+- **Click Detail Drawer:** Clicking any underlined term opens the full Detail Drawer with an optional sibling sense switcher, optional **`Sense / context label`** qualifier, and clear sections:
   - **`Summary`** — canonical quick essence
   - **`Detailed Notes`** — broader domain identity + course-tagged Markdown notes (up to `2,000` chars per course, `20` courses per term)
   - **`Process Steps`** — ordered step sequences (up to `12` steps) for multi-step processes
-  - **`Sources`** — clickable backlinks (up to `10` per term) to the originating study chats
+  - **`Sources`** — clickable backlinks (up to `10` per term, chat-diversity preserved) to the originating study chats
   - Inline **Edit** / **Delete** controls plus **`Ask in side-chat`**, and a **`+ Glossary`** selection toolbar action to capture highlighted text manually.
 
-### 2. Language-Agnostic Dual-Trie Matcher (`O(N)`, `< 1ms/msg`)
-- **2-Pass Priority Resolution:** Canonical terms always resolve ahead of aliases, preventing an alias from shadowing a dedicated entry.
+### 2. Language-Agnostic Multi-Hit Dual-Trie Matcher (`O(N)`, `< 1ms/msg`)
+- **Multi-Hit Context Ranking (`v1.3.0`):** Retains every active colliding sense and alias on each Trie node and ranks candidates deterministically per active chat (`chatId` -> non-generic `courseTags` -> canonical > alias -> strict > folded -> `updatedAt` DESC -> `slug` ASC) while protecting global/unscoped canonical terms from alias hijacking.
 - **Strict-Code Char Trie:** Exact case-sensitive matching for acronyms, mixed-case codes, chemical/molecular notations, and polarity-signed terms (`ER`, `COPI`, `COPII`, `SNARE`, `v-SNARE`, `NADPH`, `FADH2`, `mRNA`, `cAMP`, `pH`, `p53`, `G1/S`, `Ca2+`, `IL-6`), with upward-only `strictCase` classification and 1:1 Unicode subscript/superscript folding.
 - **Separator-Aware Folded Token Trie:** Unicode NFD folding, lowercase/sharp-S normalization, en-dash and hyphen awareness, and bounded prefix-stem matching for inflected languages — with **zero language-specific regular expressions**.
-- **Dense-Match Performance (`v1.2.0`):** Uses a coordinate-compressed `O(K log K)` segment tree for non-overlapping interval acceptance whenever candidate density exceeds `64` spans per message.
+- **Dense-Match Performance:** Uses a coordinate-compressed `O(K log K)` segment tree for non-overlapping interval acceptance whenever candidate density exceeds `64` spans per message.
 
-### 3. Chunked Delta Extraction & Safe Deduplication (`v1.2.0`)
+### 3. Chunked Delta Extraction, Polysemy Protection & Bloat Guards (`v1.3.0`)
 - **3-Stage Background Pipeline:**
   1. **Graph Seeding (`0` LLM):** Extracts atomic concepts directly from the knowledge graph.
   2. **Session Pre-Seeding:** Pre-populates entries from new session opening prompts and plan trees.
-  3. **Chunked Watermarked Delta Extraction:** Coalesces settled main-chat turns and side-chat Q&As into `12,000`-character delta batches (up to `6` batches per run, `3` forward-progress chunks per oversized turn, `45s` timeout) while injecting compact existing-glossary context (`2,400` chars) to avoid redundant terms.
-- **Identity Disambiguation & Polarity-Safe Slugs:** Deterministic slugification folds diacritics to merge spelling variants while minting collision-free hash-suffixed slugs for non-ASCII scripts (Greek, CJK, Cyrillic) and leading/trailing polarity signs (`+`, `-`, `−`). Safe 2-tier canonical-to-alias deduplication enforces conflict, sub-phase, and `strictCase` guards.
-- **Lossless Detail Merge & Monotonic `summaryOrigin`:** Hand-edited (`user`) summaries are never overwritten by background LLM extraction or graph seeding, while `seed` summaries upgrade cleanly when fuller `llm` notes arrive. Repeated extractions under the same course tag merge losslessly (no-op on contained snippets, upgrade on supersets, or paragraph-append new facts instead of overwriting).
+  3. **Chunked Watermarked Delta Extraction:** Coalesces settled main-chat turns and side-chat Q&As into `12,000`-character delta batches (up to `6` batches per run, `3` forward-progress chunks per oversized turn, `45s` timeout) while injecting compact existing-glossary context (`2,400` chars) with `[senseLabel]` and summary previews for matched payload terms so the extractor distinguishes homonyms from duplicates.
+- **Polysemy Disambiguation & Polarity-Safe Slugs:** Supports optional `senseLabel` (`<= 48` chars) and 4-rule sense compatibility checks (preventing cross-sense merges across homonyms and colliding aliases) while keeping `GLOSSARY_STORE_VERSION = 1` 100% backward-compatible. Deterministic slugification folds diacritics to merge spelling variants while minting collision-free hash-suffixed slugs for non-ASCII scripts, polarity signs, and disambiguated senses.
+- **Lossless Detail Merge, Chat-Diverse Sources & Bloat Guards:** Hand-edited (`user`) summaries are never overwritten by background LLM extraction or graph seeding, while `seed` summaries upgrade cleanly when fuller `llm` notes arrive. Repeated extractions skip redundant LLM paraphrases (`>= 72%` stem containment) and near-cap appends, snap Markdown clamps cleanly to word/line boundaries, and preserve chat diversity across up to `10` distinct source chats.
 
 ### 4. Crash-Safe Persistence, Optimistic Concurrency & Silent Lookup Tracking (`v1.2.0`)
 - **Atomic Writes & Auto-Recovery:** Persists `glossary.json` via atomic writes with Windows-safe rename retries (`EPERM`/`EBUSY`/`EACCES`), symlink refusal, and JSON depth caps (`24`). Maintains a rolling `glossary.json.bak` backup; if primary storage is ever corrupted, the corrupt file is quarantined (`glossary.corrupt.<ts>.json`) and state recovers automatically from `.bak`.
@@ -95,9 +96,9 @@ flowchart LR
 
 ### 5. Native Agent Tools
 Exposes three structured tools to LearnHarness `teacher`, `prober`, and `practice` agents:
-- `glossary_upsert` — Create or update a concept or multi-step process entry with summary, detailed course notes, aliases, and steps.
-- `glossary_search` — Query concepts by keyword, course tag, muted state, or `lookupCount` analytics (e.g., review terms looked up `>= 3` times).
-- `glossary_mute` — Mute or unmute a term by slug or name to control inline highlights.
+- `glossary_upsert` — Create or update a concept or multi-step process entry with optional `senseLabel`, summary, detailed course notes, aliases, and steps.
+- `glossary_search` — Query concepts by keyword, `senseLabel`, course tag, muted state, or `lookupCount` analytics (e.g., review terms looked up `>= 3` times).
+- `glossary_mute` — Mute or unmute a term by `slug`, `term`, or `term` + `senseLabel`; automatically disambiguates by active chat or returns non-mutating candidates when ambiguous.
 
 ---
 
@@ -130,7 +131,7 @@ npm test
 
 ## Localization (Optional)
 
-Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset of the 28 supported UI keys. Missing, invalid, or unknown keys fall back silently to English defaults:
+Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset of the 31 supported UI keys. Missing, invalid, or unknown keys fall back silently to English defaults:
 
 ```json
 {
@@ -161,7 +162,10 @@ Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset o
   "addToGlossary": "+ Glossary",
   "openSourceChat": "Open source chat",
   "openChat": "Open chat",
-  "emptyState": "No concepts yet. Study a session or add your first concept."
+  "emptyState": "No concepts yet. Study a session or add your first concept.",
+  "otherMeanings": "Other meanings",
+  "senseLabelField": "Sense / context label",
+  "senseDisambiguateHint": "Optional short qualifier when a term has multiple meanings"
 }
 ```
 
@@ -171,7 +175,7 @@ Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset o
 
 - **Zero External Runtime Dependencies:** `package.json` declares `"dependencies": {}`, and `scripts/build.mjs` runs `assertZeroExternalDeps` against esbuild metafiles on every build (allowing only Node built-ins `node:fs`, `node:path`, `node:crypto` in `backend.cjs` and zero external imports in `main.js`).
 - **Prototype-Pollution & Path-Traversal Hardening:** Rejects `__proto__`, `constructor`, and `prototype` keys; refuses symlinks in both storage (`glossary.json` / `.bak` / `locale.json`) and local plugin installation (`scripts/install-plugin-local.mjs`).
-- **87 Automated Tests Across 6 Suites:** Covers end-to-end flows (`e2e`), chunked extraction (`extractor`), DOM/tooltip/drawer UI (`frontend`), Dual-Trie & dense segment-tree matching (`matcher`), crash recovery/concurrency/dedup (`store`), and agent tool contracts (`tools`).
+- **99 Automated Tests Across 6 Suites:** Covers end-to-end polysemy & lifecycle flows (`e2e`), chunked extraction & enriched context (`extractor`), DOM/tooltip/drawer sense-switcher UI (`frontend`), Multi-Hit Dual-Trie & dense segment-tree matching (`matcher`), polysemy guards/crash recovery/concurrency/bloat prevention (`store`), and sense-aware agent tool contracts (`tools`).
 
 ---
 

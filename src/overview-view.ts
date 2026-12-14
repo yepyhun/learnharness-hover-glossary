@@ -32,6 +32,18 @@ export interface OverviewFilterState {
 	page: number;
 }
 
+function resolveSiblingSlugs(
+	entries: readonly GlossaryIndexItem[],
+	item: GlossaryIndexItem,
+): string[] | undefined {
+	const targetFolded = foldText(item.term);
+	const siblings = entries
+		.filter((e) => e.slug !== item.slug && foldText(e.term) === targetFolded)
+		.sort((a, b) => a.slug.localeCompare(b.slug))
+		.map((e) => e.slug);
+	return siblings.length > 0 ? [item.slug, ...siblings] : undefined;
+}
+
 export function formatConceptCount(count: number): string {
 	return count === 1 ? "1 concept" : `${count} concepts`;
 }
@@ -58,7 +70,7 @@ export function filterAndSortOverviewEntries(
 
 		if (foldedQuery) {
 			const hay = foldText(
-				`${entry.term} ${entry.aliases.join(" ")} ${entry.quickSummary} ${entry.courseTags.join(" ")}`,
+				`${entry.term} ${entry.senseLabel ?? ""} ${entry.aliases.join(" ")} ${entry.quickSummary} ${entry.courseTags.join(" ")}`,
 			);
 			if (!hay.includes(foldedQuery)) return false;
 		}
@@ -359,8 +371,11 @@ export function mountOverviewView(
 			mainCol.setAttribute("role", "button");
 			mainCol.setAttribute("tabindex", "0");
 			const openRow = () => {
+				const latestEntries = deps.getSnapshot().entries;
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
+					candidateSlugs: resolveSiblingSlugs(latestEntries, item),
+					getIndexItem: (s) => deps.getSnapshot().entries.find((e) => e.slug === s),
 					signal,
 					labels: getLabels(),
 					recordLookup: deps.recordLookup,
@@ -384,6 +399,13 @@ export function mountOverviewView(
 			termEl.className = "cg-overview-term";
 			termEl.textContent = item.term;
 			head.appendChild(termEl);
+
+			if (item.senseLabel) {
+				const senseBadge = document.createElement("span");
+				senseBadge.className = "cg-badge cg-badge--sense";
+				senseBadge.textContent = item.senseLabel;
+				head.appendChild(senseBadge);
+			}
 
 			const kindBadge = document.createElement("span");
 			kindBadge.className = "cg-badge";
@@ -432,8 +454,11 @@ export function mountOverviewView(
 			editBtn.textContent = labels.edit;
 			editBtn.addEventListener("click", (ev) => {
 				ev.stopPropagation();
+				const latestEntries = deps.getSnapshot().entries;
 				openDetailSurface(deps.ctx, {
 					slug: item.slug,
+					candidateSlugs: resolveSiblingSlugs(latestEntries, item),
+					getIndexItem: (s) => deps.getSnapshot().entries.find((e) => e.slug === s),
 					initialEdit: true,
 					signal,
 					labels: getLabels(),
