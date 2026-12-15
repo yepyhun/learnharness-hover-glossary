@@ -53,6 +53,24 @@ function defaultIsFinePointer(): boolean {
 	}
 }
 
+function resolvePortalHost(triggerEl: HTMLElement | null | undefined): HTMLElement | null {
+	if (typeof document === "undefined") return null;
+	if (triggerEl && typeof triggerEl.closest === "function") {
+		const layerEl = triggerEl.closest("[data-interaction-layer]");
+		const layerId = layerEl?.getAttribute?.("data-interaction-layer");
+		if (layerEl && layerId) {
+			const hosts = layerEl.querySelectorAll("[data-interaction-popup-host]");
+			for (let i = 0; i < hosts.length; i++) {
+				const candidate = hosts[i] as HTMLElement;
+				if (candidate.getAttribute("data-interaction-popup-host") === layerId) {
+					return candidate;
+				}
+			}
+		}
+	}
+	return document.body ?? null;
+}
+
 export class GlossaryTooltipController {
 	private readonly deps: TooltipControllerDeps;
 	private readonly now: () => number;
@@ -297,7 +315,8 @@ export class GlossaryTooltipController {
 		instant: boolean,
 		candidateSlugs: string[],
 	): void {
-		if (typeof document === "undefined" || !document.body) return;
+		const portalHost = resolvePortalHost(trigger.element);
+		if (typeof document === "undefined" || !portalHost) return;
 
 		this.clearTimer("lookup");
 		this.activeSlug = entry.slug;
@@ -329,8 +348,10 @@ export class GlossaryTooltipController {
 				this.handleLeave();
 			});
 
-			document.body.appendChild(el);
+			portalHost.appendChild(el);
 			this.portalEl = el;
+		} else if (this.portalEl.parentElement !== portalHost) {
+			portalHost.appendChild(this.portalEl);
 		}
 		this.attachDocListeners();
 

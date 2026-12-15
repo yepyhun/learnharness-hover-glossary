@@ -1,0 +1,876 @@
+/**
+ * Spoiler-safe DOM decorator for Flashcards `.fc-answer` containers.
+ *
+ * - Strict spoiler boundary: decorates ONLY text nodes inside `.fc-root .fc-answer`
+ *   (covers review cards `.fc-review-card .fc-answer` and preview cards `.fc-preview-card .fc-answer`).
+ *   Never touches question prose, card titles, buttons, inputs, or non-answer containers.
+ * - Reuses `GlossaryMatcher.matchText` and emits spans matching host `.lh-plugin-inline-decorator`
+ *   classes/attributes so host & glossary CSS and `GlossaryTooltipController` work seamlessly.
+ * - Language-agnostic course-tag inference from nearby Flashcards headings / active deck labels
+ *   against loaded glossary `courseTags` (zero hardcoded subject lists).
+ * - Coalesced `MutationObserver` with revision/text-fingerprint tracking prevents loops and double-wrapping.
+ */
+import type { PluginInlineDecoratorEvent, PluginInlineDecoratorScope } from "learnharness-plugin-api";
+import type { GlossaryMatchContext, GlossaryMatcher } from "./matcher.ts";
+import { foldText, type GlossaryIndexItem } from "./types.ts";
+
+export const FLASHCARDS_ANSWER_SELECTOR = ".fc-root .fc-answer";
+export const INLINE_DECORATOR_CLASS = "lh-plugin-inline-decorator";
+export const GLOSSARY_DECORATOR_QUALIFIED_ID = "concept-glossary/glossary-terms";
+export const FLASHCARDS_DECORATOR_SCOPE: PluginInlineDecoratorScope = "practice:settled";
+export const DOM_DECORATED_ATTR = "data-cg-dom-decorated";
+export const COURSE_TAGS_ATTR = "data-cg-course-tags";
+export const GLOSSARY_SLUG_ATTR = "data-glossary-slug";
+
+const SHOW_TEXT_FILTER = 4; // NodeFilter.SHOW_TEXT (numeric for linkedom/SSR compatibility)
+const POINTER_FOCUS_SUPPRESSION_MS = 300;
+const MAX_DECORATIONS_PER_TEXT_NODE = 200;
+
+const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+
+const SKIP_ELEMENT_TAGS: ReadonlySet<string> = new Set([
+	"code",
+	"pre",
+	"a",
+	"button",
+	"input",
+	"textarea",
+	"select",
+	"script",
+	"style",
+	"svg",
+	"math",
+	"kbd",
+]);
+
+const SIGNIFICANT_TOKEN_RE = /[\p{L}\p{N}]{3,}/gu;
+const ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
+
+export interface KnownCourseTag {
+	readonly raw: string;
+	readonly folded: string;
+	readonly tokens: readonly string[];
+}
+
+export interface FlashcardsDecoratorDeps {
+	getMatcher(): GlossaryMatcher;
+	onEnter(event: PluginInlineDecoratorEvent, context?: GlossaryMatchContext): void;
+	onLeave(event: PluginInlineDecoratorEvent): void;
+	onActivate(event: PluginInlineDecoratorEvent, context?: GlossaryMatchContext): void;
+	now?: () => number;
+	rootDocument?: Document;
+}
+
+interface AnswerDecorationState {
+	revision: number;
+	textFingerprint: string;
+	courseTagsKey: string;
+	spanCount: number;
+}
+
+function extractSignificantTokens(folded: string): string[] {
+	const tokens: string[] = [];
+	const seen = new Set<string>();
+	SIGNIFICANT_TOKEN_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = SIGNIFICANT_TOKEN_RE.exec(folded)) !== null) {
+		const tok = match[0];
+		if (!seen.has(tok)) {
+			seen.add(tok);
+			tokens.push(tok);
+		}
+	}
+	return tokens;
+}
+
+function commonPrefixLength(a: string, b: string): number {
+	const limit = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) {
+		i++;
+	}
+	return i;
+}
+
+/**
+ * Language-agnostic token similarity check supporting exact matches and bounded
+ * inflectional prefix overlap (min 5 shared leading chars and >= 70% of shorter token).
+ */
+function tokensMatch(a: string, b: string): boolean {
+	if (a === b) return true;
+	const minLen = Math.min(a.length, b.length);
+	if (minLen < 5) return false;
+	const prefixLen = commonPrefixLength(a, b);
+	return prefixLen >= Math.max(5, Math.ceil(minLen * 0.7));
+}
+
+function containsWholeSubstring(haystack: string, needle: string): boolean {
+	if (!needle || needle.length > haystack.length) return false;
+	let start = 0;
+	while (start <= haystack.length - needle.length) {
+		const idx = haystack.indexOf(needle, start);
+		if (idx < 0) return false;
+		const leftOk = idx === 0 || !ALNUM_CHAR_RE.test(haystack[idx - 1]!);
+		const rightIdx = idx + needle.length;
+		const rightOk = rightIdx === haystack.length || !ALNUM_CHAR_RE.test(haystack[rightIdx]!);
+		if (leftOk && rightOk) return true;
+		start = idx + 1;
+	}
+	return false;
+}
+
+/** Collect distinct non-generic courseTags from loaded glossary index entries. */
+export function collectKnownCourseTags(entries: readonly GlossaryIndexItem[]): KnownCourseTag[] {
+	const byFolded = new Map<string, KnownCourseTag>();
+	for (const entry of entries) {
+		if (entry.muted || !Array.isArray(entry.courseTags)) continue;
+		for (const rawTag of entry.courseTags) {
+			if (typeof rawTag !== "string") continue;
+			const cleaned = rawTag.replace(/\s+/g, " ").trim();
+			if (!cleaned) continue;
+			const folded = foldText(cleaned);
+			if (!folded || GENERIC_COURSE_TAGS_FOLDED.has(folded) || byFolded.has(folded)) continue;
+			const tokens = extractSignificantTokens(folded);
+			if (tokens.length === 0) continue;
+			byFolded.set(folded, { raw: cleaned, folded, tokens });
+		}
+	}
+	return Array.from(byFolded.values());
+}
+
+/**
+ * Match candidate heading/deck text strings against known glossary course tags.
+ * Pure, deterministic, and 100% language-agnostic (zero hardcoded subjects).
+ */
+export function matchCourseTagsFromTexts(
+	texts: readonly string[],
+	knownTags: readonly KnownCourseTag[],
+): string[] {
+	if (texts.length === 0 || knownTags.length === 0) return [];
+
+	const scored = new Map<string, { raw: string; score: number }>();
+
+	for (const rawText of texts) {
+		const cleaned = rawText.replace(/\s+/g, " ").trim();
+		if (!cleaned) continue;
+		const foldedHeading = foldText(cleaned);
+		if (!foldedHeading) continue;
+		const headingTokens = extractSignificantTokens(foldedHeading);
+
+		for (const tag of knownTags) {
+			let score = 0;
+
+			// 1. Full folded tag appears as a bounded substring of heading (strongest signal)
+			if (tag.folded.length >= 3 && containsWholeSubstring(foldedHeading, tag.folded)) {
+				score = Math.max(score, 300 + tag.folded.length);
+			}
+
+			// 2. Concise heading/deck name is a bounded substring of a longer courseTag
+			if (
+				score === 0 &&
+				foldedHeading.length >= 4 &&
+				headingTokens.length >= 1 &&
+				containsWholeSubstring(tag.folded, foldedHeading)
+			) {
+				score = Math.max(score, 220 + foldedHeading.length);
+			}
+
+			// 3. Significant token / inflectional prefix overlap
+			if (headingTokens.length > 0) {
+				let overlap = 0;
+				for (const tagTok of tag.tokens) {
+					if (headingTokens.some((hTok) => tokensMatch(tagTok, hTok))) {
+						overlap++;
+					}
+				}
+				if (overlap >= 2) {
+					score = Math.max(score, 200 + overlap * 10);
+				} else if (overlap === 1 && tag.tokens.length === 1 && tag.tokens[0]!.length >= 5) {
+					score = Math.max(score, 120 + tag.tokens[0]!.length);
+				}
+			}
+
+			if (score > 0) {
+				const prev = scored.get(tag.folded);
+				if (!prev || score > prev.score) {
+					scored.set(tag.folded, { raw: tag.raw, score });
+				}
+			}
+		}
+	}
+
+	return Array.from(scored.values())
+		.sort((a, b) => b.score - a.score || a.raw.localeCompare(b.raw))
+		.map((item) => item.raw);
+}
+
+function isHiddenElement(el: Element): boolean {
+	if ((el as HTMLElement).hidden === true) return true;
+	if (el.hasAttribute("hidden")) return true;
+	if (el.getAttribute("aria-hidden") === "true") return true;
+	return false;
+}
+
+function collectVisibleTexts(root: ParentNode, selectors: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const selector of selectors) {
+		const nodes = root.querySelectorAll(selector);
+		for (let i = 0; i < nodes.length; i++) {
+			const el = nodes[i]!;
+			if (isHiddenElement(el)) continue;
+			const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+			if (text && !seen.has(text)) {
+				seen.add(text);
+				out.push(text);
+			}
+		}
+	}
+	return out;
+}
+
+/**
+ * Infer relevant glossary courseTags for a `.fc-answer` element using tiered DOM locality:
+ * 1. Headings inside the owning `.fc-root` (e.g. `.fc-review-title`, `.fc-dialog-heading`, deck title).
+ * 2. Active/selected deck labels or headings in `.fc-library`.
+ * 3. Top-level document heading / `document.title` fallback.
+ */
+export function inferCourseTagsForAnswer(
+	answerEl: HTMLElement,
+	knownTags: readonly KnownCourseTag[],
+): string[] {
+	if (knownTags.length === 0) return [];
+	const doc = answerEl.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+
+	// Tier 1: Local `.fc-root` headings (highest locality; never polluted by background decks)
+	const fcRoot = typeof answerEl.closest === "function" ? answerEl.closest(".fc-root") : null;
+	if (fcRoot) {
+		const localTexts = collectVisibleTexts(fcRoot, [
+			".fc-review-title",
+			".fc-dialog-heading",
+			".fc-deck-title",
+			".fc-breadcrumb",
+			"h1",
+			"h2",
+			"h3",
+		]);
+		const localMatch = matchCourseTagsFromTexts(localTexts, knownTags);
+		if (localMatch.length > 0) return localMatch;
+	}
+
+	if (!doc) return [];
+
+	// Tier 2: Active / selected deck context inside `.fc-library`
+	const library = doc.querySelector(".fc-library");
+	if (library) {
+		const libraryTexts = collectVisibleTexts(library, [
+			".fc-deck-title",
+			".fc-active-deck",
+			'[aria-selected="true"] .fc-tree-label',
+			'[aria-selected="true"]',
+			'[aria-current="true"] .fc-tree-label',
+			'[aria-current="page"] .fc-tree-label',
+			"h1",
+			"h2",
+		]);
+		// Checked deck rows in Flashcards library tree
+		const checkedBoxes = library.querySelectorAll('input[type="checkbox"]:checked');
+		for (let i = 0; i < checkedBoxes.length; i++) {
+			const row = checkedBoxes[i]!.closest(".fc-tree-row, [role='treeitem'], li");
+			const label = row?.querySelector(".fc-tree-label");
+			const text = (label?.textContent ?? "").replace(/\s+/g, " ").trim();
+			if (text && !libraryTexts.includes(text)) {
+				libraryTexts.push(text);
+			}
+		}
+		const libraryMatch = matchCourseTagsFromTexts(libraryTexts, knownTags);
+		if (libraryMatch.length > 0) return libraryMatch;
+	}
+
+	// Tier 3: Document heading / title fallback
+	const docTexts = collectVisibleTexts(doc, ["main h1", '[role="main"] h1', "h1"]);
+	if (typeof doc.title === "string" && doc.title.trim()) {
+		docTexts.push(doc.title.trim());
+	}
+	return matchCourseTagsFromTexts(docTexts, knownTags);
+}
+
+function isSkippedElement(el: Element): boolean {
+	if (SKIP_ELEMENT_TAGS.has(el.tagName.toLowerCase())) return true;
+	if (
+		el.hasAttribute("data-katex") ||
+		el.hasAttribute("data-plugin-decorator") ||
+		el.hasAttribute(GLOSSARY_SLUG_ATTR) ||
+		el.hasAttribute("data-lh-glossary-term") ||
+		el.hasAttribute(DOM_DECORATED_ATTR)
+	) {
+		return true;
+	}
+	const classAttr = el.getAttribute("class");
+	if (classAttr) {
+		const classes = classAttr.trim().split(/\s+/);
+		for (let i = 0; i < classes.length; i++) {
+			const name = classes[i]!;
+			if (
+				name === "katex" ||
+				name.startsWith("katex-") ||
+				name === "math" ||
+				name.startsWith("math-")
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+function hasSkippedAncestor(textNode: Node, boundaryEl: HTMLElement): boolean {
+	let cur: Element | null = textNode.parentElement;
+	while (cur && cur !== boundaryEl) {
+		if (isSkippedElement(cur)) return true;
+		cur = cur.parentElement;
+	}
+	return false;
+}
+
+/**
+ * Cleanly remove all `[data-cg-dom-decorated="1"]` wrapper spans inside `root`
+ * and normalize affected parent elements back into contiguous text nodes.
+ */
+export function unwrapElement(root: HTMLElement): number {
+	const spans = Array.from(root.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`));
+	if (spans.length === 0) return 0;
+	const doc = root.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+	if (!doc) return 0;
+	const dirtyParents = new Set<Node>();
+	let removed = 0;
+	for (const span of spans) {
+		const parent = span.parentNode;
+		if (!parent) continue;
+		parent.replaceChild(doc.createTextNode(span.textContent ?? ""), span);
+		dirtyParents.add(parent);
+		removed++;
+	}
+	for (const parent of dirtyParents) {
+		if (typeof (parent as Element).normalize === "function") {
+			(parent as Element).normalize();
+		}
+	}
+	return removed;
+}
+
+function targetElement(target: EventTarget | null): Element | null {
+	if (!target || typeof target !== "object" || !("nodeType" in target)) return null;
+	const node = target as Node;
+	return node.nodeType === 1 ? (node as Element) : node.parentElement;
+}
+
+function normalizePointerType(value: unknown): "mouse" | "pen" | "touch" {
+	if (value === "pen" || value === "touch") return value;
+	return "mouse";
+}
+
+function parseStoredCourseTags(span: HTMLElement): string[] | undefined {
+	const raw = span.getAttribute(COURSE_TAGS_ATTR);
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			const tags = parsed.filter((t): t is string => typeof t === "string" && t.trim().length > 0);
+			return tags.length > 0 ? tags : undefined;
+		}
+	} catch {
+		// Ignore malformed attribute
+	}
+	return undefined;
+}
+
+export class FlashcardsGlossaryDecorator {
+	private readonly deps: FlashcardsDecoratorDeps;
+	private readonly now: () => number;
+	private readonly doc: Document | null;
+
+	private knownCourseTags: KnownCourseTag[] = [];
+	private revision = 0;
+	private disposed = false;
+	private mutating = false;
+	private sweepScheduled = false;
+
+	private observer: MutationObserver | null = null;
+	private readonly trackedAnswers = new Set<HTMLElement>();
+	private readonly answerState = new WeakMap<HTMLElement, AnswerDecorationState>();
+
+	private hoveredSpan: HTMLElement | null = null;
+	private hoveredInput: PluginInlineDecoratorEvent["inputType"] = "mouse";
+	private focusedSpan: HTMLElement | null = null;
+	private pointerDownActive = false;
+	private lastPointerInteractionAt = -Infinity;
+	private lastPointerType: "mouse" | "pen" | "touch" = "mouse";
+
+	constructor(deps: FlashcardsDecoratorDeps) {
+		this.deps = deps;
+		this.now = deps.now ?? (() => Date.now());
+		this.doc = deps.rootDocument ?? (typeof document !== "undefined" ? document : null);
+
+		if (this.doc) {
+			this.attachListeners(this.doc);
+			this.attachObserver(this.doc);
+			this.sweep();
+		}
+	}
+
+	updateIndex(entries: readonly GlossaryIndexItem[]): void {
+		if (this.disposed) return;
+		this.knownCourseTags = collectKnownCourseTags(entries);
+		this.revision++;
+		this.sweep();
+	}
+
+	private trackAnswer(answerEl: HTMLElement): void {
+		if (this.trackedAnswers.has(answerEl)) return;
+		this.trackedAnswers.add(answerEl);
+		answerEl.addEventListener("keydown", this.onKeyDownActivate);
+	}
+
+	private untrackAnswer(answerEl: HTMLElement): void {
+		if (!this.trackedAnswers.has(answerEl)) return;
+		this.trackedAnswers.delete(answerEl);
+		this.answerState.delete(answerEl);
+		answerEl.removeEventListener("keydown", this.onKeyDownActivate);
+	}
+
+	/** Synchronously scan and decorate all live `.fc-root .fc-answer` elements in the document. */
+	sweep(): void {
+		if (this.disposed || !this.doc) return;
+
+		// Prune any disconnected tracked answers first
+		for (const tracked of Array.from(this.trackedAnswers)) {
+			if (!tracked.isConnected) {
+				this.untrackAnswer(tracked);
+			}
+		}
+
+		this.pruneDetachedInteractions();
+
+		const answers = this.doc.querySelectorAll<HTMLElement>(FLASHCARDS_ANSWER_SELECTOR);
+		if (answers.length === 0) return;
+
+		const matcher = this.deps.getMatcher();
+		for (let i = 0; i < answers.length; i++) {
+			this.decorateAnswer(answers[i]!, matcher);
+		}
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.sweepScheduled = false;
+
+		if (this.observer) {
+			this.observer.disconnect();
+			this.observer = null;
+		}
+
+		this.clearHover();
+		this.clearFocus();
+
+		if (this.doc) {
+			this.detachListeners(this.doc);
+			this.mutating = true;
+			try {
+				for (const tracked of Array.from(this.trackedAnswers)) {
+					tracked.removeEventListener("keydown", this.onKeyDownActivate);
+					unwrapElement(tracked);
+				}
+				const remaining = this.doc.querySelectorAll<HTMLElement>(FLASHCARDS_ANSWER_SELECTOR);
+				for (let i = 0; i < remaining.length; i++) {
+					unwrapElement(remaining[i]!);
+				}
+			} finally {
+				this.mutating = false;
+			}
+		}
+
+		this.trackedAnswers.clear();
+	}
+
+	private scheduleSweep(): void {
+		if (this.disposed || this.sweepScheduled || !this.doc) return;
+		this.sweepScheduled = true;
+		const run = () => {
+			this.sweepScheduled = false;
+			if (!this.disposed) {
+				this.sweep();
+			}
+		};
+		if (typeof queueMicrotask === "function") {
+			queueMicrotask(run);
+		} else {
+			void Promise.resolve().then(run);
+		}
+	}
+
+	private attachObserver(doc: Document): void {
+		const target = doc.body;
+		if (!target) return;
+		const ObserverCtor =
+			doc.defaultView?.MutationObserver ??
+			(typeof MutationObserver !== "undefined" ? MutationObserver : undefined);
+		if (typeof ObserverCtor !== "function") return;
+
+		this.observer = new ObserverCtor(() => {
+			if (this.disposed || this.mutating) return;
+			// Fast-path early exit when outside Flashcards (0 overhead on chat/overview/settings)
+			if (this.trackedAnswers.size === 0 && !doc.querySelector(FLASHCARDS_ANSWER_SELECTOR)) {
+				return;
+			}
+			this.scheduleSweep();
+		});
+		this.observer.observe(target, { childList: true, subtree: true });
+	}
+
+	private decorateAnswer(answerEl: HTMLElement, matcher: GlossaryMatcher): void {
+		if (!answerEl.isConnected) return;
+		const doc = answerEl.ownerDocument ?? this.doc;
+		if (!doc) return;
+
+		const textFingerprint = answerEl.textContent ?? "";
+		if (!textFingerprint.trim()) {
+			const prev = this.answerState.get(answerEl);
+			if (prev && prev.spanCount > 0) {
+				this.runMuted(() => {
+					unwrapElement(answerEl);
+				});
+			}
+			this.untrackAnswer(answerEl);
+			return;
+		}
+
+		const inferredTags = inferCourseTagsForAnswer(answerEl, this.knownCourseTags);
+		const courseTagsKey = inferredTags.join("\u001f");
+		const prev = this.answerState.get(answerEl);
+
+		if (
+			prev &&
+			prev.revision === this.revision &&
+			prev.textFingerprint === textFingerprint &&
+			prev.courseTagsKey === courseTagsKey
+		) {
+			// Verify wrappers were not stripped by an external re-render with identical text
+			const hasExistingSpans =
+				prev.spanCount === 0 || answerEl.querySelector(`span[${DOM_DECORATED_ATTR}="1"]`) !== null;
+			if (hasExistingSpans) return;
+		}
+
+		const matchContext: GlossaryMatchContext | undefined =
+			inferredTags.length > 0 ? { courseTags: inferredTags } : undefined;
+		const serializedCourseTags = inferredTags.length > 0 ? JSON.stringify(inferredTags) : null;
+
+		let createdSpans = 0;
+		this.runMuted(() => {
+			// Clear active interactions if they belong to this answer before unwrapping
+			if (this.hoveredSpan && answerEl.contains(this.hoveredSpan)) {
+				this.clearHover();
+			}
+			if (this.focusedSpan && answerEl.contains(this.focusedSpan)) {
+				this.clearFocus();
+			}
+
+			unwrapElement(answerEl);
+
+			// Collect eligible text nodes first (never mutate DOM while advancing TreeWalker)
+			const textNodes: Text[] = [];
+			const walker = doc.createTreeWalker(answerEl, SHOW_TEXT_FILTER);
+			let node: Node | null;
+			while ((node = walker.nextNode()) !== null) {
+				const value = node.nodeValue;
+				if (!value || !value.trim()) continue;
+				if (hasSkippedAncestor(node, answerEl)) continue;
+				textNodes.push(node as Text);
+			}
+
+			for (const textNode of textNodes) {
+				const parent = textNode.parentNode;
+				if (!parent) continue;
+				const text = textNode.nodeValue ?? "";
+				const ranges = matcher.matchText(text, matchContext);
+				if (ranges.length === 0) continue;
+
+				const frag = doc.createDocumentFragment();
+				let cursor = 0;
+				let countForNode = 0;
+
+				for (const range of ranges) {
+					if (countForNode >= MAX_DECORATIONS_PER_TEXT_NODE) break;
+					if (
+						range.start < cursor ||
+						range.end <= range.start ||
+						range.end > text.length ||
+						!range.key
+					) {
+						continue;
+					}
+					if (range.start > cursor) {
+						frag.appendChild(doc.createTextNode(text.slice(cursor, range.start)));
+					}
+					const span = doc.createElement("span");
+					span.className = INLINE_DECORATOR_CLASS;
+					span.setAttribute("data-plugin-decorator", GLOSSARY_DECORATOR_QUALIFIED_ID);
+					span.setAttribute("data-decorator-key", range.key);
+					span.setAttribute("data-decorator-scope", FLASHCARDS_DECORATOR_SCOPE);
+					span.setAttribute(GLOSSARY_SLUG_ATTR, range.key);
+					span.setAttribute(DOM_DECORATED_ATTR, "1");
+					span.setAttribute("tabindex", "0");
+					if (serializedCourseTags) {
+						span.setAttribute(COURSE_TAGS_ATTR, serializedCourseTags);
+					}
+					span.textContent = text.slice(range.start, range.end);
+					frag.appendChild(span);
+
+					cursor = range.end;
+					countForNode++;
+					createdSpans++;
+				}
+
+				if (countForNode === 0) continue;
+				if (cursor < text.length) {
+					frag.appendChild(doc.createTextNode(text.slice(cursor)));
+				}
+				parent.replaceChild(frag, textNode);
+			}
+		});
+
+		this.trackAnswer(answerEl);
+		this.answerState.set(answerEl, {
+			revision: this.revision,
+			textFingerprint: answerEl.textContent ?? "",
+			courseTagsKey,
+			spanCount: createdSpans,
+		});
+	}
+
+	private runMuted(fn: () => void): void {
+		this.mutating = true;
+		try {
+			fn();
+		} finally {
+			// Drain mutation records generated by our own DOM updates so observer never loops
+			try {
+				this.observer?.takeRecords();
+			} catch {
+				// Synthetic observers may not implement takeRecords
+			}
+			this.mutating = false;
+		}
+	}
+
+	private findDecoratedSpan(target: EventTarget | null): HTMLElement | null {
+		const el = targetElement(target);
+		if (!el || typeof el.closest !== "function") return null;
+		const span = el.closest(`span[${DOM_DECORATED_ATTR}="1"]`) as HTMLElement | null;
+		if (!span) return null;
+		if (!span.closest(FLASHCARDS_ANSWER_SELECTOR)) return null;
+		if (span.closest("button, a, summary")) return null;
+		return span;
+	}
+
+	private buildEventPayload(
+		span: HTMLElement,
+		inputType: PluginInlineDecoratorEvent["inputType"],
+	): { detail: PluginInlineDecoratorEvent; context?: GlossaryMatchContext } | null {
+		const key =
+			span.getAttribute("data-decorator-key") || span.getAttribute(GLOSSARY_SLUG_ATTR) || "";
+		if (!key) return null;
+		const courseTags = parseStoredCourseTags(span);
+		return {
+			detail: {
+				element: span,
+				key,
+				matchedText: span.textContent ?? "",
+				scope: FLASHCARDS_DECORATOR_SCOPE,
+				inputType,
+			},
+			...(courseTags ? { context: { courseTags } } : {}),
+		};
+	}
+
+	private clearHover(): void {
+		if (!this.hoveredSpan) return;
+		const span = this.hoveredSpan;
+		const input = this.hoveredInput;
+		this.hoveredSpan = null;
+		const payload = this.buildEventPayload(span, input);
+		if (payload) {
+			this.deps.onLeave(payload.detail);
+		}
+	}
+
+	private clearFocus(): void {
+		if (!this.focusedSpan) return;
+		const span = this.focusedSpan;
+		this.focusedSpan = null;
+		const payload = this.buildEventPayload(span, "keyboard");
+		if (payload) {
+			this.deps.onLeave(payload.detail);
+		}
+	}
+
+	private pruneDetachedInteractions(): void {
+		if (this.hoveredSpan && !this.hoveredSpan.isConnected) {
+			this.clearHover();
+		}
+		if (this.focusedSpan && !this.focusedSpan.isConnected) {
+			this.clearFocus();
+		}
+	}
+
+	private readonly onDocPointerDown = (event: Event) => {
+		this.pointerDownActive = true;
+		this.lastPointerInteractionAt = this.now();
+		this.lastPointerType = normalizePointerType((event as PointerEvent).pointerType);
+	};
+
+	private readonly onDocPointerEnd = () => {
+		this.pointerDownActive = false;
+		this.lastPointerInteractionAt = this.now();
+	};
+
+	private readonly onDocKeyDownSuppression = (event: Event) => {
+		if ((event as KeyboardEvent).repeat) return;
+		this.pointerDownActive = false;
+		this.lastPointerInteractionAt = -Infinity;
+	};
+
+	private readonly onPointerEnterDelegated = (event: Event) => {
+		if (this.disposed) return;
+		const pointerEvent = event as PointerEvent;
+		if (
+			this.pointerDownActive &&
+			typeof pointerEvent.buttons === "number" &&
+			pointerEvent.buttons === 0
+		) {
+			this.pointerDownActive = false;
+			this.lastPointerInteractionAt = this.now();
+		}
+		if (
+			this.pointerDownActive ||
+			(typeof pointerEvent.buttons === "number" && pointerEvent.buttons !== 0)
+		) {
+			return;
+		}
+		const span = this.findDecoratedSpan(event.target);
+		if (!span || span === this.hoveredSpan) return;
+		const related = targetElement((event as MouseEvent).relatedTarget);
+		if (related && span.contains(related)) return;
+
+		if (this.hoveredSpan && this.hoveredSpan !== span) {
+			this.clearHover();
+		}
+		const inputType =
+			"pointerType" in pointerEvent && pointerEvent.pointerType
+				? normalizePointerType(pointerEvent.pointerType)
+				: this.lastPointerType;
+		const payload = this.buildEventPayload(span, inputType);
+		if (!payload) return;
+		this.hoveredSpan = span;
+		this.hoveredInput = inputType;
+		this.deps.onEnter(payload.detail, payload.context);
+	};
+
+	private readonly onPointerLeaveDelegated = (event: Event) => {
+		if (this.disposed) return;
+		const span = this.findDecoratedSpan(event.target);
+		if (!span || span !== this.hoveredSpan) return;
+		const related = targetElement((event as MouseEvent).relatedTarget);
+		if (related && span.contains(related)) return;
+		this.clearHover();
+	};
+
+	private readonly onFocusIn = (event: Event) => {
+		if (this.disposed) return;
+		const span = this.findDecoratedSpan(event.target);
+		if (!span) return;
+		if (
+			this.pointerDownActive ||
+			this.now() - this.lastPointerInteractionAt < POINTER_FOCUS_SUPPRESSION_MS
+		) {
+			return;
+		}
+		if (this.focusedSpan && this.focusedSpan !== span) {
+			this.clearFocus();
+		}
+		const payload = this.buildEventPayload(span, "keyboard");
+		if (!payload) return;
+		this.focusedSpan = span;
+		this.deps.onEnter(payload.detail, payload.context);
+	};
+
+	private readonly onFocusOut = (event: Event) => {
+		if (this.disposed) return;
+		const span = this.findDecoratedSpan(event.target);
+		if (!span || span !== this.focusedSpan) return;
+		this.clearFocus();
+	};
+
+	private readonly onClick = (event: Event) => {
+		if (this.disposed) return;
+		const span = this.findDecoratedSpan(event.target);
+		if (!span) return;
+		const view = this.doc?.defaultView ?? (typeof window !== "undefined" ? window : null);
+		const selection = view?.getSelection?.();
+		if (selection && !selection.isCollapsed) return;
+		const payload = this.buildEventPayload(span, this.lastPointerType);
+		if (!payload) return;
+		this.deps.onActivate(payload.detail, payload.context);
+	};
+
+	private readonly onKeyDownActivate = (event: Event) => {
+		if (this.disposed) return;
+		const keyEvent = event as KeyboardEvent;
+		if (
+			keyEvent.defaultPrevented ||
+			keyEvent.isComposing ||
+			keyEvent.altKey ||
+			keyEvent.ctrlKey ||
+			keyEvent.metaKey
+		) {
+			return;
+		}
+		if (keyEvent.key !== "Enter" && keyEvent.key !== " ") return;
+		const span = this.findDecoratedSpan(event.target);
+		if (!span) return;
+		const payload = this.buildEventPayload(span, "keyboard");
+		if (!payload) return;
+		keyEvent.preventDefault();
+		keyEvent.stopPropagation();
+		this.deps.onActivate(payload.detail, payload.context);
+	};
+
+	private attachListeners(doc: Document): void {
+		doc.addEventListener("pointerdown", this.onDocPointerDown, true);
+		doc.addEventListener("pointerup", this.onDocPointerEnd, true);
+		doc.addEventListener("pointercancel", this.onDocPointerEnd, true);
+		doc.addEventListener("keydown", this.onDocKeyDownSuppression, true);
+		doc.addEventListener("pointerover", this.onPointerEnterDelegated);
+		doc.addEventListener("mouseover", this.onPointerEnterDelegated);
+		doc.addEventListener("pointerout", this.onPointerLeaveDelegated);
+		doc.addEventListener("mouseout", this.onPointerLeaveDelegated);
+		doc.addEventListener("focusin", this.onFocusIn);
+		doc.addEventListener("focusout", this.onFocusOut);
+		doc.addEventListener("click", this.onClick);
+	}
+
+	private detachListeners(doc: Document): void {
+		doc.removeEventListener("pointerdown", this.onDocPointerDown, true);
+		doc.removeEventListener("pointerup", this.onDocPointerEnd, true);
+		doc.removeEventListener("pointercancel", this.onDocPointerEnd, true);
+		doc.removeEventListener("keydown", this.onDocKeyDownSuppression, true);
+		doc.removeEventListener("pointerover", this.onPointerEnterDelegated);
+		doc.removeEventListener("mouseover", this.onPointerEnterDelegated);
+		doc.removeEventListener("pointerout", this.onPointerLeaveDelegated);
+		doc.removeEventListener("mouseout", this.onPointerLeaveDelegated);
+		doc.removeEventListener("focusin", this.onFocusIn);
+		doc.removeEventListener("focusout", this.onFocusOut);
+		doc.removeEventListener("click", this.onClick);
+	}
+}

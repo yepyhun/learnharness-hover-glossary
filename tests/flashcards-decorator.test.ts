@@ -1,0 +1,779 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseHTML } from "linkedom";
+import type {
+	PluginFrontendContext,
+	PluginNotification,
+	PluginSurfaceProps,
+} from "learnharness-plugin-api";
+import {
+	COURSE_TAGS_ATTR,
+	DOM_DECORATED_ATTR,
+	FlashcardsGlossaryDecorator,
+	GLOSSARY_DECORATOR_QUALIFIED_ID,
+	GLOSSARY_SLUG_ATTR,
+	INLINE_DECORATOR_CLASS,
+	collectKnownCourseTags,
+	matchCourseTagsFromTexts,
+	unwrapElement,
+} from "../src/flashcards-decorator.ts";
+import { activate as activateFrontend } from "../src/main.ts";
+import { createGlossaryMatcher } from "../src/matcher.ts";
+import { TOOLTIP_COLD_DELAY_MS } from "../src/tooltip.ts";
+import {
+	GLOSSARY_UPDATED_TOPIC,
+	type GlossaryEntry,
+	type GlossaryIndexItem,
+} from "../src/types.ts";
+
+async function withDom(
+	fn: (dom: ReturnType<typeof parseHTML>) => void | Promise<void>,
+): Promise<void> {
+	const dom = parseHTML("<!doctype html><html><head><title>LearnHarness</title></head><body></body></html>");
+	const g = globalThis as Record<string, unknown>;
+	const saved: Record<string, unknown> = {
+		window: g.window,
+		document: g.document,
+		HTMLElement: g.HTMLElement,
+		Node: g.Node,
+		Event: g.Event,
+		CustomEvent: g.CustomEvent,
+		MutationObserver: g.MutationObserver,
+	};
+	g.window = dom.window;
+	g.document = dom.document;
+	g.HTMLElement = dom.HTMLElement;
+	g.Node = dom.Node;
+	g.Event = dom.Event;
+	g.CustomEvent = dom.CustomEvent;
+	g.MutationObserver = dom.window.MutationObserver;
+	Object.defineProperty(dom.window, "innerWidth", { value: 1024, configurable: true });
+	Object.defineProperty(dom.window, "innerHeight", { value: 768, configurable: true });
+	try {
+		await fn(dom);
+	} finally {
+		for (const [k, v] of Object.entries(saved)) {
+			if (v === undefined) delete g[k];
+			else g[k] = v;
+		}
+	}
+}
+
+function flushMicrotasksAndTimers(ms = 25): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeEntry(overrides: Partial<GlossaryEntry> & { slug: string; term: string }): GlossaryEntry {
+	const now = "2026-04-01T10:00:00.000Z";
+	return {
+		slug: overrides.slug,
+		term: overrides.term,
+		senseLabel: overrides.senseLabel,
+		kind: overrides.kind ?? "concept",
+		aliases: overrides.aliases ?? [],
+		strictCase: overrides.strictCase,
+		quickSummary: overrides.quickSummary ?? `Summary for ${overrides.term}`,
+		processSteps: overrides.processSteps,
+		detailsByCourse: overrides.detailsByCourse ?? [],
+		sources: overrides.sources ?? [],
+		muted: overrides.muted ?? false,
+		lookupCount: overrides.lookupCount ?? 0,
+		createdAt: overrides.createdAt ?? now,
+		updatedAt: overrides.updatedAt ?? now,
+	};
+}
+
+function toIndexItem(entry: GlossaryEntry): GlossaryIndexItem {
+	return {
+		slug: entry.slug,
+		term: entry.term,
+		...(entry.senseLabel ? { senseLabel: entry.senseLabel } : {}),
+		kind: entry.kind,
+		aliases: [...entry.aliases],
+		...(entry.strictCase !== undefined ? { strictCase: entry.strictCase } : {}),
+		quickSummary: entry.quickSummary,
+		courseTags: Array.from(
+			new Set([
+				...entry.detailsByCourse.map((d) => d.courseTag),
+				...entry.sources.map((s) => s.courseTag).filter((x): x is string => Boolean(x)),
+			]),
+		),
+		chatIds: Array.from(new Set(entry.sources.map((s) => s.chatId).filter(Boolean))),
+		muted: entry.muted,
+		lookupCount: entry.lookupCount,
+		updatedAt: entry.updatedAt,
+	};
+}
+
+function createFlashcardsHost(options: {
+	pathname?: string;
+	entries: GlossaryEntry[];
+}) {
+	const controller = new AbortController();
+	let pathname = options.pathname ?? "/plugins/flashcards";
+	const entryMap = new Map<string, GlossaryEntry>(
+		options.entries.map((e) => [e.slug, structuredClone(e)]),
+	);
+	const notifListeners = new Set<(e: PluginNotification) => void>();
+	const openSessionCalls: string[] = [];
+	const sideChatCalls: unknown[] = [];
+	let surfaceContainer: HTMLElement | null = null;
+	let revision = 1;
+
+	const ctx: PluginFrontendContext = {
+		manifest: {
+			apiVersion: 1,
+			id: "concept-glossary",
+			name: "Hover Glossary",
+			version: "1.4.0",
+			minAppVersion: "0.8.0",
+		},
+		signal: controller.signal,
+		cleanup: () => undefined,
+		registerView: () => () => undefined,
+		registerAction: () => () => undefined,
+		placeAction: () => () => undefined,
+		refreshActions: () => undefined,
+		registerInlineDecorator: () => () => undefined,
+		refreshInlineDecorators: () => undefined,
+		registerSelectionAction: () => () => undefined,
+		ui: {
+			mountMarkdown: (container, props) => {
+				container.textContent = props.text;
+				return {
+					update: (next) => {
+						if (next.text !== undefined) container.textContent = next.text;
+					},
+					dispose: () => {
+						container.textContent = "";
+					},
+				};
+			},
+			openSurface: (props: PluginSurfaceProps, opts?: { signal?: AbortSignal }) => {
+				const mountCtrl = new AbortController();
+				const onOuterAbort = () => mountCtrl.abort();
+				opts?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+				const hostDiv = document.createElement("div");
+				hostDiv.setAttribute("data-surface-title", props.title);
+				document.body.appendChild(hostDiv);
+				surfaceContainer = hostDiv;
+				let cleanupFn: (() => void) | undefined;
+				if (typeof props.content === "function") {
+					const ret = props.content(hostDiv, mountCtrl.signal);
+					if (typeof ret === "function") cleanupFn = ret;
+				} else {
+					hostDiv.appendChild(props.content);
+				}
+				let disposed = false;
+				return {
+					update: (next) => {
+						if (next.title) hostDiv.setAttribute("data-surface-title", next.title);
+					},
+					dispose: () => {
+						if (disposed) return;
+						disposed = true;
+						opts?.signal?.removeEventListener("abort", onOuterAbort);
+						mountCtrl.abort();
+						cleanupFn?.();
+						hostDiv.remove();
+						if (surfaceContainer === hostDiv) surfaceContainer = null;
+					},
+				};
+			},
+		},
+		call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+			if (op === "glossary.index") {
+				return {
+					revision,
+					entries: Array.from(entryMap.values()).map(toIndexItem),
+				} as T;
+			}
+			if (op === "glossary.get") {
+				const slug = (input as { slug: string }).slug;
+				return { entry: entryMap.get(slug) ?? null } as T;
+			}
+			if (op === "glossary.recordLookup") {
+				const slug = (input as { slug: string }).slug;
+				const entry = entryMap.get(slug);
+				if (!entry) return { recorded: false, reason: "not_found" } as T;
+				entry.lookupCount++;
+				return { recorded: true, lookupCount: entry.lookupCount } as T;
+			}
+			if (op === "glossary.mute") {
+				const { slug, muted } = input as { slug: string; muted: boolean };
+				const entry = entryMap.get(slug);
+				if (entry) {
+					entry.muted = muted;
+					revision++;
+				}
+				return { entry } as T;
+			}
+			throw new Error(`Unexpected RPC op: ${op}`);
+		},
+		onNotification: (listener) => {
+			notifListeners.add(listener);
+			return () => notifListeners.delete(listener);
+		},
+		onAppEvent: () => () => undefined,
+		onResync: () => () => undefined,
+		app: {
+			pathname: () => pathname,
+			openSession: (id) => {
+				openSessionCalls.push(id);
+			},
+			openHome: () => undefined,
+			openView: () => undefined,
+			openSettings: () => undefined,
+			openSideChat: (opts) => {
+				sideChatCalls.push(opts);
+				return true;
+			},
+		},
+	};
+
+	return {
+		ctx,
+		controller,
+		openSessionCalls,
+		sideChatCalls,
+		getSurface: () => surfaceContainer,
+		setPathname: (p: string) => {
+			pathname = p;
+		},
+		upsertEntry: (entry: GlossaryEntry) => {
+			entryMap.set(entry.slug, structuredClone(entry));
+			revision++;
+		},
+		emitUpdated: () => {
+			for (const l of notifListeners) {
+				l({ pluginId: "concept-glossary", topic: GLOSSARY_UPDATED_TOPIC, data: { revision } });
+			}
+		},
+	};
+}
+
+test("Flashcards spoiler boundary: never decorates question side, title, or controls; decorates review & preview .fc-answer", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({
+				slug: "atp",
+				term: "ATP",
+				strictCase: true,
+				quickSummary: "Primary energy currency of the cell.",
+			}),
+			makeEntry({
+				slug: "mitochondria",
+				term: "Mitochondria",
+				quickSummary: "Organelles generating cellular ATP via oxidative phosphorylation.",
+			}),
+		];
+
+		// 1. Review card BEFORE reveal (empty .fc-answer, hidden title, question has ATP & Mitochondria)
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-review-surface">
+				<div class="fc-review-stage">
+					<h2 class="fc-review-title" hidden>ATP and Mitochondria</h2>
+					<div class="fc-review-card">
+						<div class="fc-markdown"><p>Which organelle produces ATP in eukaryotic cells, and why are Mitochondria essential?</p></div>
+						<div class="fc-answer"></div>
+					</div>
+					<div class="fc-review-footer">
+						<button type="button">Reveal ATP answer</button>
+						<input type="text" value="ATP" />
+					</div>
+				</div>
+			</div>
+			<div class="fc-root fc-dialog fc-preview-dialog">
+				<h2 class="fc-dialog-heading">Mitochondria preview</h2>
+				<div class="fc-review-card fc-preview-card">
+					<div class="fc-markdown"><p>Question mentioning ATP and Mitochondria</p></div>
+					<div class="fc-answer">
+						<div class="fc-markdown"><p>Mitochondria generate ATP during respiration.</p></div>
+					</div>
+				</div>
+			</div>
+		`;
+
+		const host = createFlashcardsHost({ entries });
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		try {
+			const reviewCard = dom.document.querySelector(".fc-review-surface .fc-review-card")!;
+			const reviewQuestion = reviewCard.querySelector(":scope > .fc-markdown")!;
+			const reviewTitle = dom.document.querySelector(".fc-review-surface .fc-review-title")!;
+			const reviewFooter = dom.document.querySelector(".fc-review-surface .fc-review-footer")!;
+			const reviewAnswer = reviewCard.querySelector(".fc-answer")!;
+
+			// Strict spoiler check before reveal: 0 spans on question, title, footer, empty answer
+			assert.equal(reviewQuestion.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(reviewTitle.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(reviewFooter.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(reviewAnswer.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+
+			// Preview card: question & heading untouched, preview .fc-answer decorated!
+			const previewDialog = dom.document.querySelector(".fc-preview-dialog")!;
+			const previewHeading = previewDialog.querySelector(".fc-dialog-heading")!;
+			const previewQuestion = previewDialog.querySelector(".fc-preview-card > .fc-markdown")!;
+			const previewAnswer = previewDialog.querySelector(".fc-preview-card .fc-answer")!;
+
+			assert.equal(previewHeading.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(previewQuestion.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			const previewSpans = Array.from(previewAnswer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`));
+			assert.deepEqual(
+				previewSpans.map((s) => ({
+					text: s.textContent,
+					key: s.getAttribute("data-decorator-key"),
+					slug: s.getAttribute(GLOSSARY_SLUG_ATTR),
+					plugin: s.getAttribute("data-plugin-decorator"),
+					cls: s.className,
+					tabindex: s.getAttribute("tabindex"),
+				})),
+				[
+					{
+						text: "Mitochondria",
+						key: "mitochondria",
+						slug: "mitochondria",
+						plugin: GLOSSARY_DECORATOR_QUALIFIED_ID,
+						cls: INLINE_DECORATOR_CLASS,
+						tabindex: "0",
+					},
+					{
+						text: "ATP",
+						key: "atp",
+						slug: "atp",
+						plugin: GLOSSARY_DECORATOR_QUALIFIED_ID,
+						cls: INLINE_DECORATOR_CLASS,
+						tabindex: "0",
+					},
+				],
+			);
+
+			// 2. Dynamically reveal the review card answer (triggers MutationObserver automatically!)
+			reviewTitle.removeAttribute("hidden");
+			const revealedMd = dom.document.createElement("div");
+			revealedMd.className = "fc-markdown";
+			revealedMd.innerHTML = "<p>ATP is synthesized inside Mitochondria.</p>";
+			reviewAnswer.appendChild(revealedMd);
+
+			await flushMicrotasksAndTimers();
+
+			// Question & title STILL have 0 spans; revealed .fc-answer is decorated!
+			assert.equal(reviewQuestion.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(reviewTitle.querySelectorAll(`[${DOM_DECORATED_ATTR}]`).length, 0);
+			const revealedSpans = Array.from(reviewAnswer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`));
+			assert.deepEqual(
+				revealedSpans.map((s) => s.getAttribute("data-decorator-key")),
+				["atp", "mitochondria"],
+			);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("Flashcards hover tooltip & click/keyboard Detail Surface work on /plugins/flashcards inside interaction layer", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({
+				slug: "enzyme",
+				term: "Enzyme",
+				quickSummary: "Biological catalyst lowering activation energy.",
+				sources: [
+					{
+						chatId: "chat-bio-42",
+						chatTitle: "Enzyme Kinetics",
+						courseTag: "Biochemistry",
+						addedAt: "2026-04-01T10:00:00.000Z",
+					},
+				],
+			}),
+		];
+
+		// Mirror exact LearnHarness PluginSurface layer + popup host structure
+		dom.document.body.innerHTML = `
+			<div data-interaction-layer="surface-fc">
+				<div data-plugin-session-surface-frame="">
+					<div class="fc-root fc-review-surface">
+						<div class="fc-review-stage">
+							<h2 class="fc-review-title">Biochemistry — Catalysis</h2>
+							<div class="fc-review-card">
+								<div class="fc-markdown"><p>What speeds up biochemical reactions?</p></div>
+								<div class="fc-answer">
+									<div class="fc-markdown"><p>An Enzyme lowers the activation energy barrier.</p></div>
+								</div>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div data-interaction-popup-host="surface-fc"></div>
+			</div>
+		`;
+
+		const host = createFlashcardsHost({ pathname: "/plugins/flashcards", entries });
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		try {
+			const span = dom.document.querySelector<HTMLElement>(
+				`.fc-answer span[${DOM_DECORATED_ATTR}="1"]`,
+			);
+			assert.ok(span, "Expected decorated Enzyme span inside .fc-answer");
+			assert.equal(span.textContent, "Enzyme");
+
+			// 1. Pointer hover (pointerover) opens tooltip after cold delay inside [data-interaction-popup-host="surface-fc"]
+			const overEv = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(overEv, "pointerType", { value: "mouse" });
+			Object.defineProperty(overEv, "buttons", { value: 0 });
+			span.dispatchEvent(overEv);
+			await flushMicrotasksAndTimers(TOOLTIP_COLD_DELAY_MS + 40);
+
+			const popupHost = dom.document.querySelector('[data-interaction-popup-host="surface-fc"]')!;
+			const tooltipEl = popupHost.querySelector(".cg-tooltip");
+			assert.ok(tooltipEl, "Tooltip should portal into owning [data-interaction-popup-host]");
+			assert.equal(tooltipEl.getAttribute("data-state"), "open");
+			assert.equal(tooltipEl.getAttribute("data-slug"), "enzyme");
+			assert.match(tooltipEl.textContent ?? "", /Biological catalyst/);
+			// Non-chat route (/plugins/flashcards): "Ask about it" must be hidden
+			assert.equal(tooltipEl.querySelector('[data-action="ask-side-chat"]'), null);
+
+			// Pointer leave triggers closing flow; click closes immediately & opens Detail Surface
+			const outEv = new dom.Event("pointerout", { bubbles: true });
+			span.dispatchEvent(outEv);
+
+			// Keyboard focusin re-opens tooltip immediately
+			span.dispatchEvent(new dom.Event("focusin", { bubbles: true }));
+			assert.equal(popupHost.querySelector(".cg-tooltip")?.getAttribute("data-state"), "open");
+
+			// Click opens Detail Surface cleanly, hides "Ask in side-chat", offers "Open source chat"
+			span.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+
+			// Tooltip closed immediately on click
+			assert.equal(dom.document.querySelector(".cg-tooltip"), null);
+
+			const surface = host.getSurface();
+			assert.ok(surface, "Detail Surface should open on click");
+			assert.match(surface.textContent ?? "", /Biological catalyst/);
+			assert.equal(surface.querySelector('[data-action="ask-side-chat"]'), null);
+			const openSourceBtn = surface.querySelector<HTMLButtonElement>(
+				'[data-action="open-source-session"]',
+			);
+			assert.ok(openSourceBtn, "Non-chat route should offer Open source chat");
+
+			// Keyboard Space on focused glossary span activates Detail Surface WITHOUT triggering Flashcards root keydown
+			let fcRootKeydownCount = 0;
+			const fcRoot = dom.document.querySelector(".fc-root")!;
+			fcRoot.addEventListener("keydown", () => {
+				fcRootKeydownCount++;
+			});
+
+			const spaceEv = new dom.Event("keydown", { bubbles: true, cancelable: true }) as KeyboardEvent;
+			Object.defineProperty(spaceEv, "key", { value: " " });
+			span.dispatchEvent(spaceEv);
+			await flushMicrotasksAndTimers();
+
+			assert.equal(spaceEv.defaultPrevented, true);
+			assert.equal(fcRootKeydownCount, 0, "Space on glossary span must not propagate to Flashcards review shortcuts");
+			assert.ok(host.getSurface(), "Detail Surface should open on keyboard activation");
+
+			// Space pressed outside glossary span still reaches Flashcards root normally
+			const stage = dom.document.querySelector(".fc-review-stage")!;
+			const stageSpaceEv = new dom.Event("keydown", { bubbles: true, cancelable: true }) as KeyboardEvent;
+			Object.defineProperty(stageSpaceEv, "key", { value: " " });
+			stage.dispatchEvent(stageSpaceEv);
+			assert.equal(fcRootKeydownCount, 1);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("Flashcards decorator skips code, pre, katex, a, button, inputs, svg, and pre-marked glossary spans inside .fc-answer", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({
+				slug: "osmosis",
+				term: "Osmosis",
+				quickSummary: "Net movement of solvent across a semipermeable membrane.",
+			}),
+		];
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root">
+				<div class="fc-answer">
+					<p>
+						Skip <code>Osmosis</code>,
+						<span class="katex"><span class="katex-html">Osmosis</span></span>,
+						<span data-katex="1">Osmosis</span>,
+						<a href="#ref">Osmosis</a>,
+						<button type="button">Osmosis</button>,
+						<svg><text>Osmosis</text></svg>,
+						<span data-glossary-slug="osmosis">Osmosis</span>,
+						<span data-lh-glossary-term="1">Osmosis</span>,
+						but decorate prose Osmosis here.
+					</p>
+					<pre>Osmosis in code block</pre>
+				</div>
+			</div>
+		`;
+
+		const host = createFlashcardsHost({ entries });
+		const dispose = await activateFrontend(host.ctx);
+
+		try {
+			const answer = dom.document.querySelector(".fc-answer")!;
+			const decorated = Array.from(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`));
+			assert.equal(decorated.length, 1, "Only the single prose occurrence should be decorated");
+			assert.equal(decorated[0]!.textContent, "Osmosis");
+			assert.equal(answer.querySelectorAll(`code [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`pre [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`.katex [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`[data-katex] [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`a [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`button [${DOM_DECORATED_ATTR}]`).length, 0);
+			assert.equal(answer.querySelectorAll(`svg [${DOM_DECORATED_ATTR}]`).length, 0);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("Idempotency, live index refresh re-decoration, unwrapElement, and clean dispose()", async () => {
+	await withDom(async (dom) => {
+		const ribosome = makeEntry({
+			slug: "ribosome",
+			term: "Ribosome",
+			quickSummary: "Molecular machine synthesizing proteins from mRNA.",
+		});
+		const lysosome = makeEntry({
+			slug: "lysosome",
+			term: "Lysosome",
+			quickSummary: "Acidic organelle containing hydrolytic enzymes.",
+		});
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root">
+				<div class="fc-answer">
+					<p>The Ribosome translates mRNA while the Lysosome degrades macromolecules.</p>
+				</div>
+			</div>
+		`;
+
+		// Direct decorator unit check for repeated sweep idempotency
+		let currentEntries: GlossaryIndexItem[] = [toIndexItem(ribosome)];
+		let currentMatcher = createGlossaryMatcher(currentEntries);
+		const events: string[] = [];
+
+		const decorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => currentMatcher,
+			onEnter: (ev) => events.push(`enter:${ev.key}`),
+			onLeave: (ev) => events.push(`leave:${ev.key}`),
+			onActivate: (ev) => events.push(`activate:${ev.key}`),
+			rootDocument: dom.document,
+		});
+		decorator.updateIndex(currentEntries);
+
+		const answer = dom.document.querySelector<HTMLElement>(".fc-answer")!;
+		const originalText = answer.textContent;
+
+		// Repeated sweeps must never double-wrap or alter textContent
+		decorator.sweep();
+		decorator.sweep();
+		decorator.sweep();
+		await flushMicrotasksAndTimers();
+
+		assert.equal(answer.textContent, originalText);
+		assert.equal(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length, 1);
+		assert.equal(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}] span[${DOM_DECORATED_ATTR}]`).length, 0);
+
+		// Index update: add Lysosome, mute Ribosome -> cleanly re-decorates!
+		currentEntries = [toIndexItem({ ...ribosome, muted: true }), toIndexItem(lysosome)];
+		currentMatcher = createGlossaryMatcher(currentEntries);
+		decorator.updateIndex(currentEntries);
+
+		assert.equal(answer.textContent, originalText);
+		const updatedSpans = Array.from(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`));
+		assert.deepEqual(
+			updatedSpans.map((s) => s.getAttribute("data-decorator-key")),
+			["lysosome"],
+		);
+
+		// Dispose unwraps cleanly and disconnects MutationObserver + listeners
+		decorator.dispose();
+		assert.equal(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length, 0);
+		assert.equal(answer.textContent, originalText);
+
+		// Mutations after dispose must NOT re-decorate
+		const extraP = dom.document.createElement("p");
+		extraP.textContent = "Another Lysosome mention.";
+		answer.appendChild(extraP);
+		await flushMicrotasksAndTimers();
+		assert.equal(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length, 0);
+
+		// Also verify full activate() + GLOSSARY_UPDATED_TOPIC live refresh
+		const host = createFlashcardsHost({ entries: [ribosome] });
+		const disposeFrontend = await activateFrontend(host.ctx);
+		try {
+			assert.deepEqual(
+				Array.from(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`)).map((s) =>
+					s.getAttribute("data-decorator-key"),
+				),
+				["ribosome"],
+			);
+			host.upsertEntry(lysosome);
+			host.emitUpdated();
+			await flushMicrotasksAndTimers();
+			assert.deepEqual(
+				Array.from(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`)).map((s) =>
+					s.getAttribute("data-decorator-key"),
+				),
+				["ribosome", "lysosome", "lysosome"],
+			);
+		} finally {
+			disposeFrontend();
+		}
+
+		// After frontend dispose, all wrappers removed cleanly
+		assert.equal(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length, 0);
+		assert.equal(unwrapElement(answer), 0);
+	});
+});
+
+test("Generic language-agnostic course-tag inference disambiguates polysemous terms from .fc-review-title and .fc-library active deck", async () => {
+	await withDom(async (dom) => {
+		const nucleusBio = makeEntry({
+			slug: "nucleus-cell",
+			term: "Nucleus",
+			senseLabel: "Cell organelle",
+			quickSummary: "Membrane-bound organelle housing eukaryotic genomic DNA.",
+			detailsByCourse: [
+				{ courseTag: "Cell Biology", markdown: "Enclosed by double membrane.", updatedAt: "2026-04-01T10:00:00.000Z" },
+				{ courseTag: "General", markdown: "Ignored generic tag.", updatedAt: "2026-04-01T10:00:00.000Z" },
+			],
+			updatedAt: "2026-04-01T10:00:00.000Z",
+		});
+		const nucleusPhys = makeEntry({
+			slug: "nucleus-phys",
+			term: "Nucleus",
+			senseLabel: "Atomic core",
+			quickSummary: "Dense central core of an atom composed of protons and neutrons.",
+			detailsByCourse: [
+				{ courseTag: "Nuclear Physics", markdown: "Held together by strong nuclear force.", updatedAt: "2026-04-02T10:00:00.000Z" },
+				{ courseTag: "Knowledge Graph", markdown: "Ignored generic tag.", updatedAt: "2026-04-02T10:00:00.000Z" },
+			],
+			updatedAt: "2026-04-02T10:00:00.000Z",
+		});
+		const vectorMath = makeEntry({
+			slug: "vector-algebra",
+			term: "Vector",
+			senseLabel: "Euclidean arrow",
+			quickSummary: "Quantity having both magnitude and direction in a vector space.",
+			detailsByCourse: [
+				{ courseTag: "Linear Algebra", markdown: "Element of a vector space.", updatedAt: "2026-04-01T10:00:00.000Z" },
+			],
+			updatedAt: "2026-04-01T10:00:00.000Z",
+		});
+		const vectorBio = makeEntry({
+			slug: "vector-genetics",
+			term: "Vector",
+			senseLabel: "Gene carrier",
+			quickSummary: "DNA molecule used as a vehicle to transfer foreign genetic material.",
+			detailsByCourse: [
+				{ courseTag: "Molecular Genetics", markdown: "Plasmids and viral vectors.", updatedAt: "2026-04-02T10:00:00.000Z" },
+			],
+			updatedAt: "2026-04-02T10:00:00.000Z",
+		});
+
+		// 1. Verify generic tags are excluded and prefix overlap avoids false matches
+		const known = collectKnownCourseTags([
+			toIndexItem(nucleusBio),
+			toIndexItem(nucleusPhys),
+			toIndexItem(makeEntry({
+				slug: "staining",
+				term: "Staining",
+				detailsByCourse: [{ courseTag: "Microbiology", markdown: "Gram stain", updatedAt: "2026-04-01T10:00:00.000Z" }],
+			})),
+			toIndexItem(makeEntry({
+				slug: "glycolysis",
+				term: "Glycolysis",
+				detailsByCourse: [{ courseTag: "Biochemistry", markdown: "Glucose breakdown", updatedAt: "2026-04-01T10:00:00.000Z" }],
+			})),
+		]);
+		assert.equal(known.some((t) => t.folded === "general" || t.folded === "knowledge graph"), false);
+		assert.deepEqual(matchCourseTagsFromTexts(["Biochemical Pathways Review"], known), ["Biochemistry"]);
+		assert.deepEqual(matchCourseTagsFromTexts(["Microscope Calibration"], known), []);
+
+		// 2. Review title disambiguates Nucleus -> Cell Biology (despite Nuclear Physics having newer updatedAt!)
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row-content" aria-selected="true">
+						<button class="fc-tree-label" type="button">Linear Algebra Fundamentals</button>
+					</div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<div class="fc-review-stage">
+					<h2 class="fc-review-title">Cell Biology — Eukaryotic Organelles</h2>
+					<div class="fc-review-card">
+						<div class="fc-markdown"><p>Where is chromosomal DNA stored?</p></div>
+						<div class="fc-answer">
+							<div class="fc-markdown"><p>Inside the Nucleus.</p></div>
+						</div>
+					</div>
+				</div>
+			</div>
+		`;
+
+		const host = createFlashcardsHost({
+			pathname: "/plugins/flashcards",
+			entries: [nucleusBio, nucleusPhys, vectorMath, vectorBio],
+		});
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		try {
+			const span = dom.document.querySelector<HTMLElement>(
+				`.fc-review-surface .fc-answer span[${DOM_DECORATED_ATTR}="1"]`,
+			);
+			assert.ok(span);
+			assert.equal(span.getAttribute("data-decorator-key"), "nucleus-cell");
+			assert.deepEqual(JSON.parse(span.getAttribute(COURSE_TAGS_ATTR) ?? "[]"), ["Cell Biology"]);
+
+			// Hovering ranks Cell Biology sense first AND exposes Nuclear Physics in sense switcher
+			span.dispatchEvent(new dom.Event("focusin", { bubbles: true }));
+			const tip = dom.document.querySelector(".cg-tooltip");
+			assert.ok(tip);
+			assert.equal(tip.getAttribute("data-slug"), "nucleus-cell");
+			const pills = Array.from(tip.querySelectorAll(".cg-sense-pill")).map((p) =>
+				p.getAttribute("data-slug"),
+			);
+			assert.deepEqual(pills, ["nucleus-cell", "nucleus-phys"]);
+
+			// Switch card title to Nuclear Physics -> re-decorates and ranks nucleus-phys first!
+			const titleEl = dom.document.querySelector(".fc-review-title")!;
+			titleEl.textContent = "Nuclear Physics — Binding Energy";
+			await flushMicrotasksAndTimers();
+
+			const updatedSpan = dom.document.querySelector<HTMLElement>(
+				`.fc-review-surface .fc-answer span[${DOM_DECORATED_ATTR}="1"]`,
+			);
+			assert.ok(updatedSpan);
+			assert.equal(updatedSpan.getAttribute("data-decorator-key"), "nucleus-phys");
+
+			// 3. Fallback to active deck in .fc-library when card heading has no matching courseTag
+			titleEl.textContent = "Card 14";
+			const answerMd = dom.document.querySelector(".fc-review-surface .fc-answer .fc-markdown")!;
+			answerMd.innerHTML = "<p>A Vector can be scaled by any scalar.</p>";
+			await flushMicrotasksAndTimers();
+
+			const vecSpan = dom.document.querySelector<HTMLElement>(
+				`.fc-review-surface .fc-answer span[${DOM_DECORATED_ATTR}="1"]`,
+			);
+			assert.ok(vecSpan);
+			// Linear Algebra wins over newer Molecular Genetics thanks to .fc-library active deck label!
+			assert.equal(vecSpan.getAttribute("data-decorator-key"), "vector-algebra");
+			assert.deepEqual(JSON.parse(vecSpan.getAttribute(COURSE_TAGS_ATTR) ?? "[]"), ["Linear Algebra"]);
+		} finally {
+			dispose();
+		}
+	});
+});

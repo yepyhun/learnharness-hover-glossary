@@ -14,6 +14,7 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import { isChatRoute, openDetailSurface } from "./detail-surface.ts";
+import { FlashcardsGlossaryDecorator } from "./flashcards-decorator.ts";
 import {
 	GlossaryMatcher,
 	createGlossaryMatcher,
@@ -90,6 +91,7 @@ export async function activate(
 	let selectionActionHandle: (() => void) | null = null;
 	let registeredSelectionLabel: string | null = null;
 	let tooltip: GlossaryTooltipController | null = null;
+	let flashcardsDecorator: FlashcardsGlossaryDecorator | null = null;
 	const unregisters: Array<() => void> = [];
 	let refreshSeq = 0;
 	let appliedRefreshSeq = 0;
@@ -99,6 +101,8 @@ export async function activate(
 		if (disposed) return;
 		disposed = true;
 		ctx.signal.removeEventListener("abort", dispose);
+		flashcardsDecorator?.dispose();
+		flashcardsDecorator = null;
 		tooltip?.dispose();
 		tooltip = null;
 		activeSurface?.dispose();
@@ -172,6 +176,7 @@ export async function activate(
 		}
 		matcher = createGlossaryMatcher(entriesList);
 		syncSelectionAction(currentLabels.addToGlossary);
+		flashcardsDecorator?.updateIndex(entriesList);
 		ctx.refreshInlineDecorators();
 		notifyViews();
 	};
@@ -355,6 +360,32 @@ export async function activate(
 				},
 			}),
 		);
+
+		// 1b. Spoiler-safe Flashcards `.fc-answer` DOM decorator
+		flashcardsDecorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => matcher,
+			onEnter(info, matchContext) {
+				const candidateSlugs = matcher.resolveCandidatesForSpan(
+					info.matchedText,
+					info.key,
+					matchContext,
+				);
+				tooltip?.handleEnter(info, candidateSlugs);
+			},
+			onLeave(info) {
+				tooltip?.handleLeave(info);
+			},
+			onActivate(info, matchContext) {
+				tooltip?.closeImmediate();
+				const candidateSlugs = matcher.resolveCandidatesForSpan(
+					info.matchedText,
+					info.key,
+					matchContext,
+				);
+				openEntrySurface(candidateSlugs[0] ?? info.key, info, candidateSlugs);
+			},
+			now,
+		});
 
 		syncSelectionAction(currentLabels.addToGlossary);
 
