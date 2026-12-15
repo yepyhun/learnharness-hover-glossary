@@ -370,3 +370,55 @@ test("v1.3.0 MK-10 & BLOCKER-5: senseLabel in upsert/search and polysemy-safe ch
 		assert.equal(store.get("co")!.muted, false, "CO must never mute Co");
 	});
 });
+
+test("Track A T-T1: UPSERT_SCHEMA enforces alias/detail hygiene and glossary_upsert strips canonical-colliding aliases end-to-end", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+		const tools = createGlossaryTools(
+			{ store, onMutate: () => undefined },
+			{ chatId: "chat-guard", agent: "teacher" },
+		);
+		const upsert = tools.find((t) => t.name === "glossary_upsert")!;
+		const props = upsert.parameters.properties as Record<string, { description?: string }>;
+
+		// Schema descriptions enforce alias exclusion, headword focus, and inline jargon explanation (without "optional" on detail)
+		const aliasDesc = props.aliases?.description ?? "";
+		assert.match(aliasDesc, /distinct co-concepts/i);
+		assert.match(aliasDesc, /sibling items/i);
+		assert.match(aliasDesc, /contrasted partners/i);
+
+		const detailDesc = props.detail?.description ?? "";
+		assert.equal(/\boptional\b/i.test(detailDesc), false, "detail description must not include optional");
+		assert.match(detailDesc, /headword-focused/i);
+		assert.match(detailDesc, /checklists/i);
+		assert.match(detailDesc, /jargon inline/i);
+
+		// End-to-end tool execution strips alias colliding with an existing canonical term
+		await upsert.execute("t-rep-1", {
+			term: "Repetition",
+			senseLabel: "Active listening",
+			quickSummary: "Repeating a speaker's exact words to confirm attention.",
+			detail: "Headword-focused explanation of verbatim repetition during clinical interviews.",
+			courseTag: "Clinical Communication",
+		});
+		await upsert.execute("t-echo-1", {
+			term: "Echoing technique",
+			senseLabel: "Active listening",
+			quickSummary: "Mirroring the speaker's final words to prompt further detail.",
+			detail: "Headword-focused explanation of echoing the final phrase.",
+			courseTag: "Clinical Communication",
+		});
+		const res = await upsert.execute("t-echo-2", {
+			term: "Echoing technique",
+			senseLabel: "Active listening",
+			aliases: ["echoing", "Repetition"],
+			quickSummary: "Mirroring the speaker's final words to prompt further detail.",
+			detail: "Headword-focused explanation of echoing the final phrase.",
+			courseTag: "Clinical Communication",
+		});
+		const saved = (res.details as { entry: { slug: string; aliases: string[] } }).entry;
+		assert.deepEqual(saved.aliases, ["echoing"]);
+		assert.deepEqual(store.get(saved.slug)?.aliases, ["echoing"]);
+	});
+});

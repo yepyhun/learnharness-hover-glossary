@@ -2621,3 +2621,265 @@ test("v1.3.0 M-1..M-4: lossless v1.2.0 load, .bak senseLabel recovery, senseLabe
 		assert.equal(store.count, 0, "M-4: failed batch must roll back BOTH disambiguated senses");
 	});
 });
+
+test("Track A T-S1: write-time canonical-collision alias guard strips colliding aliases across single upserts and reverse-order batches", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// 1. Same-sense canonical collision: Repetition [Active listening] vs Echoing technique [Active listening]
+		await store.upsert({
+			term: "Repetition",
+			senseLabel: "Active listening",
+			quickSummary: "Repeating a speaker's key phrase verbatim to signal attention.",
+		});
+		await store.upsert({
+			term: "Echoing technique",
+			senseLabel: "Active listening",
+			quickSummary: "Mirroring the final words of a statement to invite elaboration.",
+		});
+		const echoed = await store.upsert({
+			term: "Echoing technique",
+			senseLabel: "Active listening",
+			aliases: ["echoing", "Repetition"],
+			quickSummary: "Mirroring the final words of a statement to invite elaboration.",
+		});
+		assert.deepEqual(echoed.entry.aliases, ["echoing"]);
+		assert.equal(store.get("repetition")?.term, "Repetition");
+
+		// 2. Unlabeled canonical collision: Misdiagnosis vs Diagnostic bias alias "misdiagnosis"
+		await store.upsert({
+			term: "Misdiagnosis",
+			quickSummary: "Assigning an incorrect clinical diagnosis to a patient presentation.",
+		});
+		await store.upsert({
+			term: "Diagnostic bias",
+			quickSummary: "Systematic cognitive distortion affecting clinical judgment.",
+		});
+		const bias = await store.upsert({
+			term: "Diagnostic bias",
+			aliases: ["cognitive error", "misdiagnosis"],
+			quickSummary: "Systematic cognitive distortion affecting clinical judgment.",
+		});
+		assert.deepEqual(bias.entry.aliases, ["cognitive error"]);
+
+		// 3. Same-course distinct-sense collision: Summary [Closing model] vs Synthesis [Active listening] in Clinical Communication
+		await store.upsert({
+			term: "Summary",
+			senseLabel: "Closing model",
+			courseTag: "Clinical Communication",
+			detail: "Structured closing summary confirming shared next steps.",
+			quickSummary: "Structured closing recap at the end of a consultation.",
+		});
+		const synth = await store.upsert({
+			term: "Synthesis",
+			senseLabel: "Active listening",
+			courseTag: "Clinical Communication",
+			detail: "Integrating key patient themes during active listening.",
+			aliases: ["Recap", "Summary"],
+			quickSummary: "Integrating central themes from multiple patient statements.",
+		});
+		assert.equal(synth.created, true);
+		assert.deepEqual(synth.entry.aliases, ["Recap"]);
+		assert.equal(store.get("summary")?.term, "Summary");
+	});
+
+	// 4. Reverse-order upsertBatch strips intra-batch canonical collision without mutating untouched pre-existing entries
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		const preExisting = await store.upsert({
+			term: "Archive note",
+			aliases: ["Briefing"],
+			quickSummary: "Pre-existing reference entry outside the upcoming batch.",
+		});
+
+		const batchRes = await store.upsertBatch([
+			{
+				term: "Debrief",
+				senseLabel: "Active listening",
+				courseTag: "Clinical Communication",
+				detail: "Structured reflection following a consultation.",
+				aliases: ["Recap", "Briefing"],
+				quickSummary: "Post-session structured reflection on communication.",
+			},
+			{
+				term: "Briefing",
+				senseLabel: "Opening model",
+				courseTag: "Clinical Communication",
+				detail: "Structured orientation before starting a session.",
+				quickSummary: "Pre-session orientation setting goals and roles.",
+			},
+		]);
+		assert.equal(batchRes.createdCount, 2);
+		const debriefBatch = batchRes.entries.find((e) => e.term === "Debrief")!;
+		assert.deepEqual(debriefBatch.aliases, ["Recap"]);
+		assert.deepEqual(store.get(debriefBatch.slug)?.aliases, ["Recap"]);
+		assert.deepEqual(
+			store.get(preExisting.entry.slug)?.aliases,
+			["Briefing"],
+			"upsertBatch 2nd pass must never mutate untouched pre-existing entries outside finalBySlug",
+		);
+
+		// Short unlabeled reverse-order batch (alias < 5 chars bypasses Tier-2 cross-merge)
+		const shortBatch = await store.upsertBatch([
+			{
+				term: "Acoustic reflection",
+				aliases: ["Reverb", "Echo"],
+				quickSummary: "Bounce of a sound wavefront off a hard boundary.",
+			},
+			{
+				term: "Echo",
+				quickSummary: "Perceptually distinct delayed return of a reflected sound wave.",
+			},
+		]);
+		assert.equal(shortBatch.createdCount, 2);
+		const acousticEntry = shortBatch.entries.find((e) => e.term === "Acoustic reflection")!;
+		assert.deepEqual(acousticEntry.aliases, ["Reverb"]);
+		assert.deepEqual(store.get(acousticEntry.slug)?.aliases, ["Reverb"]);
+	});
+});
+
+test("Track A T-S2: canonical-collision alias guard preserves cross-discipline homonyms, shared non-canonical aliases, and strict-case codes", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		// (a) Cross-discipline distinct senseLabel + zero shared non-generic courseTag (even if both also have generic "General")
+		await store.upsert({
+			term: "Echo",
+			senseLabel: "Acoustics",
+			detailsByCourse: [
+				{ courseTag: "General", markdown: "Generic acoustic overview." },
+				{ courseTag: "Acoustics 101", markdown: "Delayed reflection off a distant surface." },
+			],
+			quickSummary: "Delayed sound wave returning to the listener.",
+		});
+		const reflection = await store.upsert({
+			term: "Reflection",
+			senseLabel: "Optics",
+			detailsByCourse: [
+				{ courseTag: "General", markdown: "Generic optical overview." },
+				{ courseTag: "Optics 201", markdown: "Wavefront bounce at a reflective boundary." },
+			],
+			aliases: ["Echo", "Specular return"],
+			quickSummary: "Change in direction of a light wavefront at an interface.",
+		});
+		assert.deepEqual(reflection.entry.aliases, ["Echo", "Specular return"]);
+
+		// (b) Shared non-canonical alias on true homonyms
+		const mathMatrix = await store.upsert({
+			term: "Matrix",
+			senseLabel: "Mathematics",
+			aliases: ["array"],
+			quickSummary: "Rectangular table of numbers representing a linear transformation.",
+		});
+		const matMatrix = await store.upsert({
+			term: "Matrix",
+			senseLabel: "Materials science",
+			aliases: ["array", "binder phase"],
+			quickSummary: "Continuous phase binding reinforcing fibers in a composite.",
+		});
+		assert.deepEqual(mathMatrix.entry.aliases, ["array"]);
+		assert.deepEqual(matMatrix.entry.aliases, ["array", "binder phase"]);
+
+		// (c) Strict-case code CO vs Cobalt alias "Co"
+		await store.upsert({
+			term: "CO",
+			strictCase: true,
+			quickSummary: "Carbon monoxide diatomic gas.",
+		});
+		const cobalt = await store.upsert({
+			term: "Cobalt",
+			aliases: ["Co"],
+			quickSummary: "Ferromagnetic transition metal with atomic number 27.",
+		});
+		assert.deepEqual(cobalt.entry.aliases, ["Co"]);
+	});
+});
+
+test("Track A T-S3: replaceCollections: true preserves omitted collections, clears explicit empty arrays and omitted senseLabel, and replaces non-empty detail", async () => {
+	await withTempDir(async (dir) => {
+		const store = new GlossaryStore(dir);
+		store.load();
+
+		const initial = await store.upsert({
+			term: "Active listening",
+			senseLabel: "Communication",
+			kind: "process",
+			aliases: ["Reflective listening", "AL"],
+			processSteps: ["Attend", "Reflect", "Confirm"],
+			courseTag: "Clinical Skills",
+			detail: "Original structured listening note.",
+			quickSummary: "Structured listening method confirming speaker meaning.",
+		});
+		const slug = initial.entry.slug;
+
+		// 1. Omitted aliases, processSteps, detailsByCourse, and detail are preserved
+		const omitted = await store.upsert({
+			slug,
+			term: "Active listening",
+			senseLabel: "Communication",
+			quickSummary: "Updated canonical hover summary.",
+			replaceCollections: true,
+		});
+		assert.deepEqual(omitted.entry.aliases, ["Reflective listening", "AL"]);
+		assert.deepEqual(omitted.entry.processSteps, ["Attend", "Reflect", "Confirm"]);
+		assert.equal(omitted.entry.detailsByCourse.length, 1);
+		assert.equal(omitted.entry.detailsByCourse[0]?.markdown, "Original structured listening note.");
+		assert.equal(omitted.entry.senseLabel, "Communication");
+
+		// 2. Empty or whitespace-only detail with omitted detailsByCourse still preserves existing detailsByCourse
+		for (const blankDetail of ["", "   "]) {
+			const blankRes = await store.upsert({
+				slug,
+				term: "Active listening",
+				senseLabel: "Communication",
+				quickSummary: "Updated canonical hover summary.",
+				detail: blankDetail,
+				replaceCollections: true,
+			});
+			assert.equal(blankRes.entry.detailsByCourse.length, 1);
+			assert.equal(blankRes.entry.detailsByCourse[0]?.markdown, "Original structured listening note.");
+		}
+
+		// 3. Omitted senseLabel with replaceCollections: true MUST still clear senseLabel
+		const clearedSense = await store.upsert({
+			slug,
+			term: "Active listening",
+			quickSummary: "Updated canonical hover summary.",
+			replaceCollections: true,
+		});
+		assert.equal(clearedSense.entry.senseLabel, undefined);
+		assert.deepEqual(clearedSense.entry.aliases, ["Reflective listening", "AL"]);
+		assert.deepEqual(clearedSense.entry.processSteps, ["Attend", "Reflect", "Confirm"]);
+		assert.equal(clearedSense.entry.detailsByCourse.length, 1);
+
+		// 4. Non-empty detail still replaces detailsByCourse
+		const replacedDetail = await store.upsert({
+			slug,
+			term: "Active listening",
+			quickSummary: "Updated canonical hover summary.",
+			courseTag: "Clinical Skills",
+			detail: "Fresh note.",
+			replaceCollections: true,
+		});
+		assert.equal(replacedDetail.entry.detailsByCourse.length, 1);
+		assert.equal(replacedDetail.entry.detailsByCourse[0]?.markdown, "Fresh note.");
+
+		// 5. Explicit empty arrays clear aliases, processSteps, and detailsByCourse
+		const clearedAll = await store.upsert({
+			slug,
+			term: "Active listening",
+			quickSummary: "Updated canonical hover summary.",
+			aliases: [],
+			processSteps: [],
+			detailsByCourse: [],
+			replaceCollections: true,
+		});
+		assert.deepEqual(clearedAll.entry.aliases, []);
+		assert.equal(clearedAll.entry.processSteps, undefined);
+		assert.deepEqual(clearedAll.entry.detailsByCourse, []);
+	});
+});

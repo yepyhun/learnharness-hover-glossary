@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { isStrictCodeTerm } from "./matcher.ts";
 import {
 	DEFAULT_GLOSSARY_LABELS,
+	GENERIC_COURSE_TAGS_FOLDED,
 	GLOSSARY_STORE_VERSION,
 	LOOKUP_COOLDOWN_MS,
 	MAX_ALIASES,
@@ -258,6 +259,29 @@ function areCanonicalTermsCompatible(
 		return foldText(existingTrimmed) === foldText(incomingTrimmed);
 	}
 	return canonicalIdentityKey(existingTrimmed, false) === canonicalIdentityKey(incomingTrimmed, false);
+}
+
+function extractNonGenericCourseTagsFolded(
+	entry: Pick<GlossaryEntry, "detailsByCourse" | "sources">,
+): Set<string> {
+	const tags = new Set<string>();
+	for (const raw of extractCourseTags(entry)) {
+		const folded = foldText(raw.trim());
+		if (folded && !GENERIC_COURSE_TAGS_FOLDED.has(folded)) {
+			tags.add(folded);
+		}
+	}
+	return tags;
+}
+
+function sharesNonGenericCourseTag(
+	a: ReadonlySet<string>,
+	b: ReadonlySet<string>,
+): boolean {
+	for (const tag of a) {
+		if (b.has(tag)) return true;
+	}
+	return false;
 }
 
 function isSafeCrossSurface(surface: string): boolean {
@@ -1086,6 +1110,37 @@ export class GlossaryStore {
 		return null;
 	}
 
+	private filterCanonicalCollidingAliases(
+		slug: string,
+		aliases: readonly string[],
+		senseLabel: string | undefined,
+		courseContext: Pick<GlossaryEntry, "detailsByCourse" | "sources">,
+	): string[] {
+		if (aliases.length === 0) return [];
+		const others = Object.values(this.data.entries).filter((other) => other.slug !== slug);
+		if (others.length === 0) return [...aliases];
+		const foldedSense = senseLabel ? foldSenseLabel(senseLabel) : "";
+		let selfCourseTags: Set<string> | undefined;
+		return aliases.filter((alias) => {
+			for (const other of others) {
+				if (!areCanonicalTermsCompatible(other, alias)) continue;
+				const otherFoldedSense = other.senseLabel ? foldSenseLabel(other.senseLabel) : "";
+				const distinctNonEmptySenses = Boolean(
+					foldedSense && otherFoldedSense && foldedSense !== otherFoldedSense,
+				);
+				if (distinctNonEmptySenses) {
+					selfCourseTags ??= extractNonGenericCourseTagsFolded(courseContext);
+					const otherCourseTags = extractNonGenericCourseTagsFolded(other);
+					if (!sharesNonGenericCourseTag(selfCourseTags, otherCourseTags)) {
+						continue;
+					}
+				}
+				return false;
+			}
+			return true;
+		});
+	}
+
 	private buildUpsertEntry(
 		input: GlossaryUpsertInput,
 		nowIso: string,
@@ -1319,17 +1374,19 @@ export class GlossaryStore {
 				? existing.term
 				: rawTermTrimmed;
 
-		const mergedAliases = existing && !input.replaceCollections
+		const rawMergedAliases = existing && !input.replaceCollections
 			? normalizeAliases(
 					[...existing.aliases, ...incomingAliases, ...(crossMatched ? [rawTermTrimmed] : [])],
 					finalTerm,
 				)
-			: normalizeAliases(incomingAliases, finalTerm);
+			: existing && !Array.isArray(input.aliases)
+				? normalizeAliases(existing.aliases, finalTerm)
+				: normalizeAliases(incomingAliases, finalTerm);
 
 		let processSteps: string[] | undefined;
 		if (rawSteps !== undefined) {
 			processSteps = incomingSteps;
-		} else if (existing && !input.replaceCollections) {
+		} else if (existing) {
 			processSteps = existing.processSteps ? [...existing.processSteps] : undefined;
 		}
 
@@ -1350,8 +1407,11 @@ export class GlossaryStore {
 				: existing?.strictCase;
 
 		// Merge course-tagged Markdown details
+		const hasExplicitDetails =
+			Array.isArray(input.detailsByCourse) ||
+			(typeof input.detail === "string" && input.detail.trim().length > 0);
 		const detailsMap = new Map<string, GlossaryCourseDetail>();
-		if (existing && !input.replaceCollections) {
+		if (existing && (!input.replaceCollections || !hasExplicitDetails)) {
 			for (const d of existing.detailsByCourse) {
 				detailsMap.set(d.courseTag.toLowerCase(), { ...d });
 			}
@@ -1408,6 +1468,12 @@ export class GlossaryStore {
 			});
 		}
 		const sources = normalizeSources(combinedSources, nowIso);
+		const mergedAliases = this.filterCanonicalCollidingAliases(
+			slug,
+			rawMergedAliases,
+			nextSenseLabel,
+			{ detailsByCourse, sources },
+		);
 
 		const entry: GlossaryEntry = {
 			slug,
@@ -1519,6 +1585,22 @@ export class GlossaryStore {
 					}
 					this.data.entries[built.slug] = built.entry;
 					finalBySlug.set(built.slug, built.entry);
+				}
+
+				if (finalBySlug.size > 1) {
+					for (const [slug, entry] of finalBySlug.entries()) {
+						const filteredAliases = this.filterCanonicalCollidingAliases(
+							slug,
+							entry.aliases,
+							entry.senseLabel,
+							entry,
+						);
+						if (filteredAliases.length !== entry.aliases.length) {
+							const updatedEntry: GlossaryEntry = { ...entry, aliases: filteredAliases };
+							this.data.entries[slug] = updatedEntry;
+							finalBySlug.set(slug, updatedEntry);
+						}
+					}
 				}
 
 				const watermarksChanged = this.applyWatermarkPatch(watermarks);

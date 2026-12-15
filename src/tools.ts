@@ -49,7 +49,7 @@ const UPSERT_SCHEMA = {
 		aliases: {
 			type: "array",
 			items: { type: "string" },
-			description: `Optional true synonyms, abbreviations, or alternate spellings of this exact concept only (max ${MAX_ALIASES}).`,
+			description: `Optional true synonyms, abbreviations, or alternate spellings of this exact headword only — never include distinct co-concepts, sibling items from a list, or contrasted partners (max ${MAX_ALIASES}).`,
 		},
 		strictCase: {
 			type: "boolean",
@@ -62,7 +62,7 @@ const UPSERT_SCHEMA = {
 		},
 		detail: {
 			type: "string",
-			description: `Always provide for every substantive entry: fuller Markdown explanation for the clicked full view. Ground detail first in the concept's broader domain identity (overall structure, main roles, mechanisms, and distinctions — never narrow solely to the current turn's angle), then briefly connect lesson-specific context; expand on quickSummary rather than repeating it (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
+			description: `Always provide for every substantive entry: fuller, headword-focused Markdown explanation for the clicked full view. Ground detail first in the headword's broader domain identity (its own structure, main roles, mechanisms, and concise contrasts — never narrow solely to the current turn's angle, and never dump broader sibling or flashcard checklists when the headword is only one item in a list), then briefly connect lesson-specific context; briefly explain any referenced technical jargon inline rather than leaving unexplained bare keyword bullets; expand on quickSummary rather than repeating it (<= ${MAX_DETAIL_MARKDOWN_LEN} chars).`,
 		},
 		courseTag: {
 			type: "string",

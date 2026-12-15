@@ -332,7 +332,7 @@ export function clampText(input: string, maxLen: number): string {
 }
 
 const CONTENT_STEM_TOKEN_RE = /[\p{L}\p{N}]{5,}/gu;
-const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+export const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
 
 /**
  * Language-agnostic content stem extractor (0 stopwords, 0 language tables):

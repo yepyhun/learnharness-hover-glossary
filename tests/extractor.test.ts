@@ -1862,3 +1862,18 @@ test("v1.3.0 MK-8: P1 surfaces all colliding senses with [senseLabel] + summary 
 		assert.ok(parsed![0]!.senseLabel && parsed![0]!.senseLabel!.length <= MAX_SENSE_LABEL_LEN);
 	});
 });
+
+test("Track A T-E1: all 3 prompt modes enforce distinct-concept/sibling alias exclusion, headword-focused detail, and inline jargon explanation", () => {
+	for (const mode of ["preseed", "delta", "selection"] as const) {
+		const prompt = buildSystemPrompt(mode, mode === "selection" ? 1 : 12);
+		assert.match(prompt, /distinct co-concepts/i, `${mode}: must exclude distinct co-concepts from aliases`);
+		assert.match(prompt, /sibling items/i, `${mode}: must exclude sibling items from aliases`);
+		assert.match(prompt, /contrasted partners/i, `${mode}: must exclude contrasted partners from aliases`);
+		assert.match(prompt, /headword-focused/i, `${mode}: detail must be headword-focused`);
+		assert.match(prompt, /checklists/i, `${mode}: detail must forbid dumping broader sibling/flashcard checklists`);
+		assert.match(prompt, /jargon inline/i, `${mode}: detail must instruct explaining referenced jargon inline`);
+	}
+	const selPrompt = buildSystemPrompt("selection", 1);
+	assert.equal(/everyday words/i.test(selPrompt), false, "selection prompt must remain exempt from everyday words rule");
+	assert.equal(selPrompt.includes("ALIAS HYGIENE"), false, "selection prompt must not include background ALIAS HYGIENE header");
+});
