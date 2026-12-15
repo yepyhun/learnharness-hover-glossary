@@ -46,6 +46,9 @@ const SKIP_ELEMENT_TAGS: ReadonlySet<string> = new Set([
 
 const SIGNIFICANT_TOKEN_RE = /[\p{L}\p{N}]{3,}/gu;
 const ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
+const TREE_ROW_SELECTOR = '.fc-tree-row, [data-plugin-tree-row], [role="treeitem"], li';
+const DECK_OCCURRENCE_CHILD_RE = /^(deck:[^:]+):/;
+const ARCHIVE_KEY_RE = /^archive(?::|$)/i;
 
 export interface KnownCourseTag {
 	readonly raw: string;
@@ -103,6 +106,14 @@ function tokensMatch(a: string, b: string): boolean {
 	if (minLen < 5) return false;
 	const prefixLen = commonPrefixLength(a, b);
 	return prefixLen >= Math.max(5, Math.ceil(minLen * 0.7));
+}
+
+/**
+ * Bounded 4+ char abbreviation prefix match used only as a secondary token match
+ * for multi-token course tags after another token already matched strictly.
+ */
+function isAbbreviationPrefixMatch(tagTok: string, headingTok: string): boolean {
+	return headingTok.length >= 4 && tagTok.length > headingTok.length && tagTok.startsWith(headingTok);
 }
 
 function containsWholeSubstring(haystack: string, needle: string): boolean {
@@ -176,17 +187,40 @@ export function matchCourseTagsFromTexts(
 				score = Math.max(score, 220 + foldedHeading.length);
 			}
 
-			// 3. Significant token / inflectional prefix overlap
+			// 3. Significant token / inflectional prefix overlap (+ bounded 4+ char abbreviation for multi-token tags)
 			if (headingTokens.length > 0) {
-				let overlap = 0;
+				let strictOverlap = 0;
+				let abbrevOverlap = 0;
+				const usedHeadingTokens = new Set<string>();
+				const unmatchedTagTokens: string[] = [];
 				for (const tagTok of tag.tokens) {
-					if (headingTokens.some((hTok) => tokensMatch(tagTok, hTok))) {
-						overlap++;
+					const strictHit = headingTokens.find(
+						(hTok) => !usedHeadingTokens.has(hTok) && tokensMatch(tagTok, hTok),
+					);
+					if (strictHit !== undefined) {
+						strictOverlap++;
+						usedHeadingTokens.add(strictHit);
+					} else {
+						unmatchedTagTokens.push(tagTok);
 					}
 				}
-				if (overlap >= 2) {
-					score = Math.max(score, 200 + overlap * 10);
-				} else if (overlap === 1 && tag.tokens.length === 1 && tag.tokens[0]!.length >= 5) {
+				if (tag.tokens.length >= 2 && strictOverlap >= 1) {
+					for (const tagTok of unmatchedTagTokens) {
+						const abbrevHit = headingTokens.find(
+							(hTok) =>
+								!usedHeadingTokens.has(hTok) &&
+								isAbbreviationPrefixMatch(tagTok, hTok),
+						);
+						if (abbrevHit !== undefined) {
+							abbrevOverlap++;
+							usedHeadingTokens.add(abbrevHit);
+						}
+					}
+				}
+				const totalOverlap = strictOverlap + abbrevOverlap;
+				if (totalOverlap >= 2) {
+					score = Math.max(score, 200 + strictOverlap * 10 + abbrevOverlap * 6);
+				} else if (strictOverlap === 1 && tag.tokens.length === 1 && tag.tokens[0]!.length >= 5) {
 					score = Math.max(score, 120 + tag.tokens[0]!.length);
 				}
 			}
@@ -230,15 +264,101 @@ function collectVisibleTexts(root: ParentNode, selectors: readonly string[]): st
 	return out;
 }
 
+function isDeckOccurrenceKey(key: string): boolean {
+	return key.startsWith("deck:") && !key.includes(":p:") && !key.includes(":cue:");
+}
+
+function findDeckLabelByKey(library: Element, deckKey: string): string | null {
+	const candidates = library.querySelectorAll("[data-fc-occurrence], [data-plugin-tree-row]");
+	for (let i = 0; i < candidates.length; i++) {
+		const node = candidates[i]!;
+		if (
+			node.getAttribute("data-fc-occurrence") === deckKey ||
+			node.getAttribute("data-plugin-tree-row") === deckKey
+		) {
+			const labelEl = node.querySelector(".fc-tree-label");
+			const text = (labelEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+			if (text) return text;
+		}
+	}
+	return null;
+}
+
+function resolveDeckLabelForRow(targetEl: Element, row: Element, library: Element): string | null {
+	const occEl = targetEl.closest("[data-fc-occurrence]");
+	const occKey =
+		(occEl && row.contains(occEl) ? occEl.getAttribute("data-fc-occurrence") : null) ??
+		row.getAttribute("data-fc-occurrence") ??
+		row.getAttribute("data-plugin-tree-row") ??
+		row.querySelector("[data-fc-occurrence]")?.getAttribute("data-fc-occurrence") ??
+		null;
+
+	if (occKey) {
+		if (ARCHIVE_KEY_RE.test(occKey)) return null;
+		const childMatch = DECK_OCCURRENCE_CHILD_RE.exec(occKey);
+		if (childMatch) {
+			return findDeckLabelByKey(library, childMatch[1]!);
+		}
+	}
+
+	const labelEl = row.querySelector(".fc-tree-label");
+	const text = (labelEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+	return text || null;
+}
+
+function collectVisibleDeckLabels(library: Element): string[] {
+	const hasTreeAttrs =
+		library.querySelector("[data-fc-occurrence], [data-plugin-tree-row]") !== null;
+	if (!hasTreeAttrs) {
+		return collectVisibleTexts(library, [".fc-tree-label"]);
+	}
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const labels = library.querySelectorAll(".fc-tree-label");
+	for (let i = 0; i < labels.length; i++) {
+		const labelEl = labels[i]!;
+		if (isHiddenElement(labelEl)) continue;
+		const container = labelEl.closest("[data-fc-occurrence], [data-plugin-tree-row]");
+		if (!container || !library.contains(container) || isHiddenElement(container)) continue;
+
+		const occAttr = container.getAttribute("data-fc-occurrence");
+		const rowAttr = container.getAttribute("data-plugin-tree-row");
+		if (occAttr !== null) {
+			if (!isDeckOccurrenceKey(occAttr)) continue;
+			const parentRow = container.closest("[data-plugin-tree-row]");
+			if (parentRow && library.contains(parentRow) && isHiddenElement(parentRow)) continue;
+		} else if (rowAttr !== null) {
+			const depth = container.getAttribute("data-plugin-tree-depth");
+			if (!isDeckOccurrenceKey(rowAttr) || (depth !== null && depth !== "0")) continue;
+		} else {
+			continue;
+		}
+
+		const text = (labelEl.textContent ?? "").replace(/\s+/g, " ").trim();
+		if (text && !seen.has(text)) {
+			seen.add(text);
+			out.push(text);
+		}
+	}
+	return out;
+}
+
+export interface InferCourseTagsOptions {
+	readonly lastActivatedDeckLabel?: string | null;
+}
+
 /**
  * Infer relevant glossary courseTags for a `.fc-answer` element using tiered DOM locality:
  * 1. Headings inside the owning `.fc-root` (e.g. `.fc-review-title`, `.fc-dialog-heading`, deck title).
- * 2. Active/selected deck labels or headings in `.fc-library`.
+ * 1.5. Last deck row activated by click/keyboard inside `.fc-library`.
+ * 2. Active/selected/checked deck labels or headings in `.fc-library`.
+ * 2.5. Unambiguous single-course fallback when all visible `.fc-library .fc-tree-label` rows resolve to one courseTag.
  * 3. Top-level document heading / `document.title` fallback.
  */
 export function inferCourseTagsForAnswer(
 	answerEl: HTMLElement,
 	knownTags: readonly KnownCourseTag[],
+	options?: InferCourseTagsOptions,
 ): string[] {
 	if (knownTags.length === 0) return [];
 	const doc = answerEl.ownerDocument ?? (typeof document !== "undefined" ? document : null);
@@ -259,6 +379,13 @@ export function inferCourseTagsForAnswer(
 		if (localMatch.length > 0) return localMatch;
 	}
 
+	// Tier 1.5: Last deck row activated inside `.fc-library` (e.g. direct Review button click)
+	const activatedDeckLabel = options?.lastActivatedDeckLabel?.trim();
+	if (activatedDeckLabel) {
+		const activatedMatch = matchCourseTagsFromTexts([activatedDeckLabel], knownTags);
+		if (activatedMatch.length > 0) return activatedMatch;
+	}
+
 	if (!doc) return [];
 
 	// Tier 2: Active / selected deck context inside `.fc-library`
@@ -275,17 +402,40 @@ export function inferCourseTagsForAnswer(
 			"h2",
 		]);
 		// Checked deck rows in Flashcards library tree
-		const checkedBoxes = library.querySelectorAll('input[type="checkbox"]:checked');
-		for (let i = 0; i < checkedBoxes.length; i++) {
-			const row = checkedBoxes[i]!.closest(".fc-tree-row, [role='treeitem'], li");
-			const label = row?.querySelector(".fc-tree-label");
-			const text = (label?.textContent ?? "").replace(/\s+/g, " ").trim();
+		const checkboxes = library.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+		for (let i = 0; i < checkboxes.length; i++) {
+			const box = checkboxes[i]!;
+			if (!box.checked) continue;
+			const row = box.closest(TREE_ROW_SELECTOR);
+			const text = row && library.contains(row) ? resolveDeckLabelForRow(box, row, library) : null;
 			if (text && !libraryTexts.includes(text)) {
 				libraryTexts.push(text);
 			}
 		}
 		const libraryMatch = matchCourseTagsFromTexts(libraryTexts, knownTags);
 		if (libraryMatch.length > 0) return libraryMatch;
+
+		// Tier 2.5: Unambiguous visible `.fc-library` deck-row fallback
+		// (only when every visible deck row resolves to the same single courseTag)
+		const visibleDeckLabels = collectVisibleDeckLabels(library);
+		if (visibleDeckLabels.length > 0) {
+			const distinctTags = new Set<string>();
+			let allMatched = true;
+			for (const label of visibleDeckLabels) {
+				const matched = matchCourseTagsFromTexts([label], knownTags);
+				if (matched.length === 0) {
+					allMatched = false;
+					break;
+				}
+				for (const tag of matched) {
+					distinctTags.add(tag);
+				}
+				if (distinctTags.size > 1) break;
+			}
+			if (allMatched && distinctTags.size === 1) {
+				return Array.from(distinctTags);
+			}
+		}
 	}
 
 	// Tier 3: Document heading / title fallback
@@ -433,6 +583,7 @@ export class FlashcardsGlossaryDecorator {
 	private pointerDownActive = false;
 	private lastPointerInteractionAt = -Infinity;
 	private lastPointerType: "mouse" | "pen" | "touch" = "mouse";
+	private lastActivatedDeckLabel: string | null = null;
 
 	constructor(deps: FlashcardsDecoratorDeps) {
 		this.deps = deps;
@@ -500,6 +651,7 @@ export class FlashcardsGlossaryDecorator {
 
 		this.clearHover();
 		this.clearFocus();
+		this.lastActivatedDeckLabel = null;
 
 		if (this.doc) {
 			this.detachListeners(this.doc);
@@ -573,7 +725,9 @@ export class FlashcardsGlossaryDecorator {
 			return;
 		}
 
-		const inferredTags = inferCourseTagsForAnswer(answerEl, this.knownCourseTags);
+		const inferredTags = inferCourseTagsForAnswer(answerEl, this.knownCourseTags, {
+			lastActivatedDeckLabel: this.lastActivatedDeckLabel,
+		});
 		const courseTagsKey = inferredTags.join("\u001f");
 		const prev = this.answerState.get(answerEl);
 
@@ -751,6 +905,55 @@ export class FlashcardsGlossaryDecorator {
 		}
 	}
 
+	private setLastActivatedDeckLabel(nextLabel: string | null): void {
+		if (nextLabel !== this.lastActivatedDeckLabel) {
+			this.lastActivatedDeckLabel = nextLabel;
+			if (this.trackedAnswers.size > 0) {
+				this.scheduleSweep();
+			}
+		}
+	}
+
+	private captureActivatedDeck(target: EventTarget | null): void {
+		const el = targetElement(target);
+		if (!el || typeof el.closest !== "function") return;
+		const library = el.closest(".fc-library");
+		if (!library) return;
+
+		const row = el.closest(TREE_ROW_SELECTOR) ?? el.closest(".fc-tree-row-content");
+		if (row && library.contains(row)) {
+			this.setLastActivatedDeckLabel(resolveDeckLabelForRow(el, row, library));
+			return;
+		}
+
+		// Non-row controls inside `.fc-library` (e.g. `.fc-scope-actions` "Review all" / "Review selected")
+		// clear stale activated deck state so Tier 2 / Tier 2.5 govern cleanly.
+		if (el.closest(".fc-scope-actions, button, [role='button'], a")) {
+			this.setLastActivatedDeckLabel(null);
+		}
+	}
+
+	private readonly onDocLibraryClick = (event: Event) => {
+		if (this.disposed) return;
+		this.captureActivatedDeck(event.target);
+	};
+
+	private readonly onDocLibraryKeyDown = (event: Event) => {
+		if (this.disposed) return;
+		const keyEvent = event as KeyboardEvent;
+		if (
+			keyEvent.repeat ||
+			keyEvent.isComposing ||
+			keyEvent.altKey ||
+			keyEvent.ctrlKey ||
+			keyEvent.metaKey
+		) {
+			return;
+		}
+		if (keyEvent.key !== "Enter" && keyEvent.key !== " ") return;
+		this.captureActivatedDeck(event.target);
+	};
+
 	private readonly onDocPointerDown = (event: Event) => {
 		this.pointerDownActive = true;
 		this.lastPointerInteractionAt = this.now();
@@ -878,6 +1081,8 @@ export class FlashcardsGlossaryDecorator {
 		doc.addEventListener("pointerup", this.onDocPointerEnd, true);
 		doc.addEventListener("pointercancel", this.onDocPointerEnd, true);
 		doc.addEventListener("keydown", this.onDocKeyDownSuppression, true);
+		doc.addEventListener("click", this.onDocLibraryClick, true);
+		doc.addEventListener("keydown", this.onDocLibraryKeyDown, true);
 		doc.addEventListener("pointerover", this.onPointerEnterDelegated);
 		doc.addEventListener("mouseover", this.onPointerEnterDelegated);
 		doc.addEventListener("pointerout", this.onPointerLeaveDelegated);
@@ -892,6 +1097,8 @@ export class FlashcardsGlossaryDecorator {
 		doc.removeEventListener("pointerup", this.onDocPointerEnd, true);
 		doc.removeEventListener("pointercancel", this.onDocPointerEnd, true);
 		doc.removeEventListener("keydown", this.onDocKeyDownSuppression, true);
+		doc.removeEventListener("click", this.onDocLibraryClick, true);
+		doc.removeEventListener("keydown", this.onDocLibraryKeyDown, true);
 		doc.removeEventListener("pointerover", this.onPointerEnterDelegated);
 		doc.removeEventListener("mouseover", this.onPointerEnterDelegated);
 		doc.removeEventListener("pointerout", this.onPointerLeaveDelegated);

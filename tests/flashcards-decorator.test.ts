@@ -14,6 +14,7 @@ import {
 	GLOSSARY_SLUG_ATTR,
 	INLINE_DECORATOR_CLASS,
 	collectKnownCourseTags,
+	inferCourseTagsForAnswer,
 	matchCourseTagsFromTexts,
 	unwrapElement,
 } from "../src/flashcards-decorator.ts";
@@ -772,6 +773,496 @@ test("Generic language-agnostic course-tag inference disambiguates polysemous te
 			// Linear Algebra wins over newer Molecular Genetics thanks to .fc-library active deck label!
 			assert.equal(vecSpan.getAttribute("data-decorator-key"), "vector-algebra");
 			assert.deepEqual(JSON.parse(vecSpan.getAttribute(COURSE_TAGS_ATTR) ?? "[]"), ["Linear Algebra"]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("Flashcards course-tag inference: 4-char abbreviation matching, activated deck row tracking, and unambiguous single-course library fallback", async () => {
+	await withDom(async (dom) => {
+		const barrierComm = makeEntry({
+			slug: "barrier-comm",
+			term: "Barrier",
+			senseLabel: "Clinical communication",
+			quickSummary: "Obstacle hindering patient-clinician understanding.",
+			detailsByCourse: [
+				{
+					courseTag: "Medical Communication",
+					markdown: "Language, cultural, or emotional barriers in interviews.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+			updatedAt: "2026-04-01T10:00:00.000Z",
+		});
+		const barrierPhys = makeEntry({
+			slug: "barrier-phys",
+			term: "Barrier",
+			senseLabel: "Fluid dynamics",
+			quickSummary: "Physical boundary impeding laminar flow.",
+			detailsByCourse: [
+				{
+					courseTag: "Fluid Physics",
+					markdown: "Boundary layers form along solid barriers.",
+					updatedAt: "2026-04-05T10:00:00.000Z",
+				},
+			],
+			updatedAt: "2026-04-05T10:00:00.000Z",
+		});
+		const singleTokenComm = makeEntry({
+			slug: "channel-comm",
+			term: "Channel",
+			detailsByCourse: [
+				{
+					courseTag: "Communication",
+					markdown: "Medium carrying a signal.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+		});
+		const unicodeTagEntry = makeEntry({
+			slug: "naive-comm",
+			term: "Signal",
+			detailsByCourse: [
+				{
+					courseTag: "Na\u00efve Communication",
+					markdown: "Baseline signal model.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+		});
+		const selfPrefixTagEntry = makeEntry({
+			slug: "cell-cellular",
+			term: "Membrane",
+			detailsByCourse: [
+				{
+					courseTag: "Cell Cellular",
+					markdown: "Synthetic double-token prefix guard fixture.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+		});
+
+		const known = collectKnownCourseTags([
+			toIndexItem(barrierComm),
+			toIndexItem(barrierPhys),
+			toIndexItem(singleTokenComm),
+			toIndexItem(unicodeTagEntry),
+			toIndexItem(selfPrefixTagEntry),
+		]);
+
+		// 1. Safe 4-char abbreviation matching for multi-token tags without false positives
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Medical Comm - Block 2"], known),
+			["Medical Communication"],
+			"multi-token tag should match when 1 token matches strictly and another matches via 4-char abbreviation prefix",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Naive Comm - Block 1"], known),
+			["Na\u00efve Communication"],
+			"abbreviation prefix match should stay language-agnostic across Unicode folding",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Comm - Block 2"], known),
+			[],
+			"isolated 4-char word without another strict token match must NOT match multi-token or single-token tags",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Comm"], known),
+			[],
+			"single-token tag Communication must NOT match 4-char abbreviation Comm",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Medi Comm"], known),
+			[],
+			"two 4-char abbreviations with zero strict matches must NOT match",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Cell Notes"], known),
+			[],
+			"single heading token must NOT double-count as both strict match and abbreviation prefix",
+		);
+
+		// 2. Clicking a deck row's Review button in .fc-library tracks deck context for .fc-review-surface
+		//    even when no row is aria-selected / checked (and even when another row IS aria-selected!).
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row" data-deck="comm">
+						<span class="fc-tree-label">Medical Comm - Block 2</span>
+						<button type="button" class="fc-review-btn">Review</button>
+					</div>
+					<div class="fc-tree-row" data-deck="phys" aria-selected="true">
+						<span class="fc-tree-label">Fluid Physics - Unit 1</span>
+						<button type="button" class="fc-review-btn">Review</button>
+					</div>
+				</div>
+			</div>
+		`;
+
+		const commBtn = dom.document.querySelector<HTMLButtonElement>('[data-deck="comm"] .fc-review-btn')!;
+
+		const host = createFlashcardsHost({
+			pathname: "/plugins/flashcards",
+			entries: [barrierComm, barrierPhys],
+		});
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		try {
+			// User clicks Review on "Medical Comm - Block 2"
+			commBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+
+			// Flashcards mounts review overlay with a proposition-only title (no course name)
+			const overlay = dom.document.createElement("div");
+			overlay.className = "fc-root fc-review-surface";
+			overlay.innerHTML = `
+				<div class="fc-review-stage">
+					<h2 class="fc-review-title">[T01-03] Cultural competence 4 elements</h2>
+					<div class="fc-review-card">
+						<div class="fc-markdown"><p>Name one obstacle in interviews.</p></div>
+						<div class="fc-answer">
+							<div class="fc-markdown"><p>Overcoming a Barrier improves rapport.</p></div>
+						</div>
+					</div>
+				</div>
+			`;
+			dom.document.body.appendChild(overlay);
+			await flushMicrotasksAndTimers();
+
+			const span = overlay.querySelector<HTMLElement>(`.fc-answer span[${DOM_DECORATED_ATTR}="1"]`);
+			assert.ok(span, "Expected decorated Barrier span inside review .fc-answer");
+			assert.equal(
+				span.getAttribute("data-decorator-key"),
+				"barrier-comm",
+				"Activated deck Medical Comm - Block 2 must beat aria-selected Fluid Physics and newer updatedAt",
+			);
+			assert.deepEqual(
+				JSON.parse(span.getAttribute(COURSE_TAGS_ATTR) ?? "[]"),
+				["Medical Communication"],
+			);
+
+			// Keyboard Enter on Fluid Physics row Review button switches activated deck context
+			const physBtn = dom.document.querySelector<HTMLButtonElement>('[data-deck="phys"] .fc-review-btn')!;
+			const enterEv = new dom.Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(enterEv, "key", { value: "Enter" });
+			physBtn.dispatchEvent(enterEv);
+			await flushMicrotasksAndTimers();
+
+			const switchedSpan = overlay.querySelector<HTMLElement>(`.fc-answer span[${DOM_DECORATED_ATTR}="1"]`);
+			assert.ok(switchedSpan);
+			assert.equal(switchedSpan.getAttribute("data-decorator-key"), "barrier-phys");
+			assert.deepEqual(
+				JSON.parse(switchedSpan.getAttribute(COURSE_TAGS_ATTR) ?? "[]"),
+				["Fluid Physics"],
+			);
+
+			// Tier 1 local .fc-review-title still takes priority over lastActivatedDeckLabel
+			const titleEl = overlay.querySelector(".fc-review-title")!;
+			titleEl.textContent = "Medical Communication — Active Listening";
+			await flushMicrotasksAndTimers();
+
+			const localOverrideSpan = overlay.querySelector<HTMLElement>(
+				`.fc-answer span[${DOM_DECORATED_ATTR}="1"]`,
+			);
+			assert.ok(localOverrideSpan);
+			assert.equal(localOverrideSpan.getAttribute("data-decorator-key"), "barrier-comm");
+		} finally {
+			dispose();
+		}
+
+		// 3. Tier 2.5: Unambiguous single-course .fc-library fallback vs mixed-course library returning []
+		const twoCourseKnown = collectKnownCourseTags([toIndexItem(barrierComm), toIndexItem(barrierPhys)]);
+
+		// 3a. Single-course library (all visible decks resolve to Medical Communication, none selected/clicked)
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row"><span class="fc-tree-label">Medical Comm - Block 1</span></div>
+					<div class="fc-tree-row"><span class="fc-tree-label">Medical Comm - Block 2</span></div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-03] Cultural competence 4 elements</h2>
+				<div class="fc-answer"><p>Barrier</p></div>
+			</div>
+		`;
+		const singleAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(singleAnswer, twoCourseKnown),
+			["Medical Communication"],
+			"Single-course library fallback should return the sole unambiguous courseTag",
+		);
+
+		// 3b. Mixed-course library (2 distinct courseTags across decks) -> must return [] (never guess!)
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row"><span class="fc-tree-label">Medical Comm - Block 1</span></div>
+					<div class="fc-tree-row"><span class="fc-tree-label">Fluid Physics - Unit 1</span></div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-03] Cultural competence 4 elements</h2>
+				<div class="fc-answer"><p>Barrier</p></div>
+			</div>
+		`;
+		const mixedAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(mixedAnswer, twoCourseKnown),
+			[],
+			"Mixed-course library must return [] rather than guessing a courseTag",
+		);
+
+		// 3c. Library with an unmatched deck alongside a matched deck -> must return [] (not all decks resolve to one course)
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row"><span class="fc-tree-label">Medical Comm - Block 1</span></div>
+					<div class="fc-tree-row"><span class="fc-tree-label">World History - Chapter 4</span></div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-03] Cultural competence 4 elements</h2>
+				<div class="fc-answer"><p>Barrier</p></div>
+			</div>
+		`;
+		const partialAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(partialAnswer, twoCourseKnown),
+			[],
+			"Library with unmatched unrelated decks must return []",
+		);
+	});
+});
+
+test("Flashcards real-DOM edge cases: strict vs abbrev ranking, abbrev token dedup, expanded deck + Archive Tier 2.5, scope-action reset, and child cue deck lookup", async () => {
+	await withDom(async (dom) => {
+		const medicalComm = makeEntry({
+			slug: "barrier-comm",
+			term: "Barrier",
+			senseLabel: "Clinical communication",
+			quickSummary: "Obstacle hindering patient-clinician understanding.",
+			detailsByCourse: [
+				{
+					courseTag: "Medical Communication",
+					markdown: "Communication barriers in interviews.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+			updatedAt: "2026-04-01T10:00:00.000Z",
+		});
+		const fluidPhys = makeEntry({
+			slug: "barrier-phys",
+			term: "Barrier",
+			senseLabel: "Fluid dynamics",
+			quickSummary: "Physical boundary impeding laminar flow.",
+			detailsByCourse: [
+				{
+					courseTag: "Fluid Physics",
+					markdown: "Boundary layers form along solid barriers.",
+					updatedAt: "2026-04-05T10:00:00.000Z",
+				},
+			],
+			updatedAt: "2026-04-05T10:00:00.000Z",
+		});
+		const medicalSkills = makeEntry({
+			slug: "skills-entry",
+			term: "Intake",
+			detailsByCourse: [
+				{
+					courseTag: "Medical Skills",
+					markdown: "Clinical intake skills.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+		});
+		const medicalCommonComm = makeEntry({
+			slug: "common-comm-entry",
+			term: "Intake",
+			detailsByCourse: [
+				{
+					courseTag: "Medical Common Communication",
+					markdown: "Synthetic double-prefix tag fixture.",
+					updatedAt: "2026-04-01T10:00:00.000Z",
+				},
+			],
+		});
+
+		// 1. Strict-only multi-token match ranks strictly ahead of abbreviation-assisted match (kills M4),
+		//    and a single 4-char heading token ("comm") cannot satisfy two unmatched tag tokens.
+		const rankingTags = collectKnownCourseTags([
+			toIndexItem(medicalComm),
+			toIndexItem(medicalSkills),
+			toIndexItem(medicalCommonComm),
+		]);
+		const ranked = matchCourseTagsFromTexts(["Medical Comm Skills"], rankingTags);
+		assert.equal(
+			ranked[0],
+			"Medical Skills",
+			"Strict 2-token match (Medical Skills) must rank strictly ahead of abbreviation-assisted matches",
+		);
+		assert.ok(ranked.includes("Medical Communication"));
+		assert.ok(ranked.includes("Medical Common Communication"));
+
+		// 2. Real PluginTree DOM Tier 2.5: expanded single-course deck (with visible prop + cue labels)
+		//    AND Archive row still resolves the sole deck courseTag.
+		const twoCourseKnown = collectKnownCourseTags([toIndexItem(medicalComm), toIndexItem(fluidPhys)]);
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div data-plugin-tree-row="deck:d1" data-plugin-tree-depth="0">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d1">
+							<span class="fc-tree-label">Medical Comm - Block 2</span>
+						</div>
+					</div>
+					<div data-plugin-tree-row="deck:d1:p:p1" data-plugin-tree-depth="1">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d1:p:p1">
+							<span class="fc-tree-label">[T01-03] Cultural competence 4 elements</span>
+						</div>
+					</div>
+					<div data-plugin-tree-row="deck:d1:p:p1:cue:c1" data-plugin-tree-depth="2">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d1:p:p1:cue:c1">
+							<span class="fc-tree-label">What are the four elements?</span>
+						</div>
+					</div>
+					<div data-plugin-tree-row="archive" data-plugin-tree-depth="0">
+						<div class="fc-tree-row-content" data-fc-occurrence="archive">
+							<span class="fc-tree-label">Archive</span>
+						</div>
+					</div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-03] Cultural competence 4 elements</h2>
+				<div class="fc-answer"><p>Barrier</p></div>
+			</div>
+		`;
+		const expandedAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(expandedAnswer, twoCourseKnown),
+			["Medical Communication"],
+			"Expanded single-course deck with child prop/cue rows and Archive row must still resolve sole courseTag",
+		);
+
+		// 3. Scope actions ("Review all" / "Review selected") clear stale lastActivatedDeckLabel;
+		//    clicking a child cue row resolves owning deck label; clicking Archive clears stale deck label.
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-scope-actions">
+					<button type="button" class="fc-review-all-btn">Review all</button>
+					<button type="button" class="fc-review-selected-btn">Review selected</button>
+				</div>
+				<div class="fc-tree">
+					<div data-plugin-tree-row="deck:d1" data-plugin-tree-depth="0">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d1">
+							<input type="checkbox" class="fc-deck-check" />
+							<span class="fc-tree-label">Medical Comm - Block 2</span>
+							<button type="button" class="fc-deck-review-btn">Review</button>
+						</div>
+					</div>
+					<div data-plugin-tree-row="deck:d1:p:p1:cue:c1" data-plugin-tree-depth="2">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d1:p:p1:cue:c1">
+							<span class="fc-tree-label">What hinders clinical rapport?</span>
+							<button type="button" class="fc-cue-preview-btn">Preview</button>
+						</div>
+					</div>
+					<div data-plugin-tree-row="deck:d2" data-plugin-tree-depth="0">
+						<div class="fc-tree-row-content" data-fc-occurrence="deck:d2">
+							<input type="checkbox" class="fc-deck-check" />
+							<span class="fc-tree-label">Fluid Physics - Unit 1</span>
+							<button type="button" class="fc-deck-review-btn">Review</button>
+						</div>
+					</div>
+					<div data-plugin-tree-row="archive" data-plugin-tree-depth="0">
+						<div class="fc-tree-row-content" data-fc-occurrence="archive">
+							<span class="fc-tree-label">Archive</span>
+							<button type="button" class="fc-archive-btn">Open</button>
+						</div>
+					</div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-03] General card</h2>
+				<div class="fc-answer"><p>Overcoming a Barrier.</p></div>
+			</div>
+		`;
+
+		const host = createFlashcardsHost({
+			pathname: "/plugins/flashcards",
+			entries: [medicalComm, fluidPhys],
+		});
+		const dispose = await activateFrontend(host.ctx, { isFinePointer: () => true });
+
+		try {
+			const reviewAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+
+			// 3a. Click child cue row Preview -> resolves owning deck d1 ("Medical Comm - Block 2"), NOT cue question text!
+			const cuePreviewBtn = dom.document.querySelector<HTMLButtonElement>(".fc-cue-preview-btn")!;
+			cuePreviewBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+
+			let span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(
+				span.getAttribute("data-decorator-key"),
+				"barrier-comm",
+				"Activating child cue row must resolve owning deck label Medical Comm - Block 2",
+			);
+			assert.deepEqual(JSON.parse(span.getAttribute(COURSE_TAGS_ATTR) ?? "[]"), ["Medical Communication"]);
+
+			// 3b. Click "Review all" in .fc-scope-actions -> clears stale Medical Communication deck label!
+			//     With mixed-course library (d1 + d2) and no checked rows, inferred courseTags becomes [] (falls back to newer barrier-phys).
+			const reviewAllBtn = dom.document.querySelector<HTMLButtonElement>(".fc-review-all-btn")!;
+			reviewAllBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+
+			span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(
+				span.getAttribute(COURSE_TAGS_ATTR),
+				null,
+				"Review all must clear stale lastActivatedDeckLabel and not leak previous deck tag in mixed library",
+			);
+
+			// 3c. Activate d1 again, then check d2 checkbox + click "Review selected" -> Tier 2 checked box wins!
+			const d1ReviewBtn = dom.document.querySelector<HTMLButtonElement>(
+				'[data-plugin-tree-row="deck:d1"] .fc-deck-review-btn',
+			)!;
+			d1ReviewBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+			span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(span.getAttribute("data-decorator-key"), "barrier-comm");
+
+			const d2Check = dom.document.querySelector<HTMLInputElement>(
+				'[data-plugin-tree-row="deck:d2"] input[type="checkbox"]',
+			)!;
+			d2Check.checked = true;
+			const reviewSelectedBtn = dom.document.querySelector<HTMLButtonElement>(".fc-review-selected-btn")!;
+			reviewSelectedBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+
+			span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(
+				span.getAttribute("data-decorator-key"),
+				"barrier-phys",
+				"Review selected must clear stale d1 activation so checked d2 checkbox resolves Fluid Physics",
+			);
+			assert.deepEqual(JSON.parse(span.getAttribute(COURSE_TAGS_ATTR) ?? "[]"), ["Fluid Physics"]);
+
+			// 3d. Uncheck d2, activate d1, then click Archive row -> clears stale deck label
+			d2Check.checked = false;
+			d1ReviewBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+			span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(span.getAttribute("data-decorator-key"), "barrier-comm");
+
+			const archiveBtn = dom.document.querySelector<HTMLButtonElement>(".fc-archive-btn")!;
+			archiveBtn.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			await flushMicrotasksAndTimers();
+			span = reviewAnswer.querySelector<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`)!;
+			assert.equal(
+				span.getAttribute(COURSE_TAGS_ATTR),
+				null,
+				"Clicking Archive row must clear stale lastActivatedDeckLabel",
+			);
 		} finally {
 			dispose();
 		}

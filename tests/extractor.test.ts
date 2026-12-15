@@ -1836,6 +1836,13 @@ test("v1.3.0 MK-8: P1 surfaces all colliding senses with [senseLabel] + summary 
 		assert.equal(selPrompt.includes("POLYSEMY / HOMONYMS"), false);
 		assert.equal(selPrompt.includes("ALIAS HYGIENE"), false);
 
+		// All modes explicitly forbid bare generic single-word common nouns as model-step aliases
+		for (const mode of ["preseed", "delta", "selection"] as const) {
+			const prompt = buildSystemPrompt(mode, 12);
+			assert.match(prompt, /single-word common nouns/i);
+			assert.match(prompt, /5R Roadblocks/);
+		}
+
 		// Parser extracts and clamps senseLabel <= MAX_SENSE_LABEL_LEN
 		const overlongLabel = "A".repeat(MAX_SENSE_LABEL_LEN + 20);
 		const parsed = parseExtractedEntriesJson(
