@@ -4,6 +4,15 @@
  */
 import type { PluginBackendContext } from "learnharness-plugin-api";
 import { GlossaryExtractor, seedFromGraph } from "./extractor.ts";
+import {
+	QUICK_ASK_MAX_TOKENS,
+	QUICK_ASK_TIMEOUT_MS,
+	buildQuickAskMessages,
+	extractQuickAskAnswerText,
+	resolveQuickAskModel,
+	validateQuickAskInput,
+	type QuickAskResponse,
+} from "./quick-ask.ts";
 import { GlossaryStore, loadLocaleOverrides } from "./store.ts";
 import {
 	GLOSSARY_AGENT_KINDS,
@@ -191,6 +200,57 @@ export async function activate(
 					return { recorded: false, reason: "not_found" };
 				}
 				return store.recordLookup(slug);
+			}),
+		);
+
+		// Inline Quick Ask RPC for non-chat routes (LH-03 compliant, strictly bounded)
+		unregisters.push(
+			ctx.handle("glossary.quickAsk", async (input): Promise<QuickAskResponse> => {
+				const validated = validateQuickAskInput(input);
+				const entry = store.get(validated.slug);
+				if (!entry) {
+					throw new Error(`Glossary entry not found: ${validated.slug}`);
+				}
+				if (ctx.signal.aborted) {
+					throw new Error("Quick Ask request was cancelled");
+				}
+				const catalog = await ctx.inference.catalog();
+				if (ctx.signal.aborted) {
+					throw new Error("Quick Ask request was cancelled");
+				}
+				const resolved = resolveQuickAskModel(catalog);
+				if (!resolved) {
+					throw new Error("No inference model is configured or available for Quick Ask.");
+				}
+				const prompt = buildQuickAskMessages(entry, validated, options.now);
+				const response = await ctx.inference.complete({
+					model: resolved.model,
+					purpose: "user",
+					context: {
+						systemPrompt: prompt.systemPrompt,
+						messages: prompt.messages,
+					},
+					options: {
+						maxTokens: QUICK_ASK_MAX_TOKENS,
+						timeoutMs: QUICK_ASK_TIMEOUT_MS,
+						maxRetries: 0,
+					},
+					signal: ctx.signal,
+				});
+				if (ctx.signal.aborted || response.stopReason === "aborted") {
+					throw new Error("Quick Ask request was cancelled");
+				}
+				if (response.stopReason === "error") {
+					throw new Error(response.errorMessage || "Quick Ask inference failed");
+				}
+				const answer = extractQuickAskAnswerText(response);
+				if (!answer) {
+					throw new Error("Quick Ask returned an empty response");
+				}
+				return {
+					answer,
+					modelLabel: resolved.label,
+				};
 			}),
 		);
 

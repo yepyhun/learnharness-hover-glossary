@@ -14,7 +14,11 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import { isChatRoute, openDetailSurface } from "./detail-surface.ts";
-import { FlashcardsGlossaryDecorator } from "./flashcards-decorator.ts";
+import {
+	FlashcardsGlossaryDecorator,
+	extractCardContextFromElement,
+	getStoredCourseTags,
+} from "./flashcards-decorator.ts";
 import {
 	GlossaryMatcher,
 	createGlossaryMatcher,
@@ -228,12 +232,18 @@ export async function activate(
 		slug: string,
 		trigger?: Parameters<NonNullable<Parameters<PluginFrontendContext["registerInlineDecorator"]>[0]["onActivate"]>>[0],
 		candidateSlugs?: readonly string[],
+		extra?: { focusQuickAsk?: boolean; cardContext?: string; activeCourseTag?: string },
 	) => {
+		const cardContext = extra?.cardContext ?? extractCardContextFromElement(trigger?.element);
+		const activeCourseTag = extra?.activeCourseTag ?? getStoredCourseTags(trigger?.element)?.[0];
 		activeSurface?.dispose();
 		activeSurface = openDetailSurface(ctx, {
 			slug,
 			trigger,
 			candidateSlugs,
+			...(extra?.focusQuickAsk ? { focusQuickAsk: true } : {}),
+			...(cardContext ? { cardContext } : {}),
+			...(activeCourseTag ? { activeCourseTag } : {}),
 			getIndexItem: (s) => entriesBySlug.get(s),
 			labels: currentLabels,
 			recordLookup: recordLookupSilent,
@@ -301,6 +311,9 @@ export async function activate(
 			},
 			onOpenDetail: (slug, candidateSlugs, trigger) => {
 				openEntrySurface(slug, trigger, candidateSlugs);
+			},
+			onQuickAsk: (slug, candidateSlugs, trigger) => {
+				openEntrySurface(slug, trigger, candidateSlugs, { focusQuickAsk: true });
 			},
 			canAskInSideChat: () => isChatRoute(ctx.app.pathname()),
 			onAskInSideChat: (slug, trigger) => {
@@ -382,7 +395,10 @@ export async function activate(
 					info.key,
 					matchContext,
 				);
-				openEntrySurface(candidateSlugs[0] ?? info.key, info, candidateSlugs);
+				openEntrySurface(candidateSlugs[0] ?? info.key, info, candidateSlugs, {
+					cardContext: extractCardContextFromElement(info.element),
+					activeCourseTag: matchContext?.courseTags?.[0],
+				});
 			},
 			now,
 		});

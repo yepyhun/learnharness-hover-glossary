@@ -12,6 +12,7 @@
  */
 import type { PluginInlineDecoratorEvent, PluginInlineDecoratorScope } from "learnharness-plugin-api";
 import type { GlossaryMatchContext, GlossaryMatcher } from "./matcher.ts";
+import { QUICK_ASK_MAX_CARD_CONTEXT_LEN } from "./quick-ask.ts";
 import { foldText, type GlossaryIndexItem } from "./types.ts";
 
 export const FLASHCARDS_ANSWER_SELECTOR = ".fc-root .fc-answer";
@@ -383,6 +384,32 @@ function parseStoredCourseTags(span: HTMLElement): string[] | undefined {
 		// Ignore malformed attribute
 	}
 	return undefined;
+}
+
+/** Read inferred courseTags persisted on a decorated Flashcards span. */
+export function getStoredCourseTags(el: HTMLElement | null | undefined): string[] | undefined {
+	if (!el || typeof el.getAttribute !== "function") return undefined;
+	return parseStoredCourseTags(el);
+}
+
+/**
+ * Spoiler-safe card context extractor: reads trimmed text ONLY from the owning
+ * Flashcards `.fc-answer` element (never question prose), bounded to <= maxLen chars.
+ */
+export function extractCardContextFromElement(
+	el: HTMLElement | null | undefined,
+	maxLen = QUICK_ASK_MAX_CARD_CONTEXT_LEN,
+): string | undefined {
+	if (!el || typeof el.closest !== "function") return undefined;
+	const answerEl = el.closest(FLASHCARDS_ANSWER_SELECTOR) ?? el.closest(".fc-answer");
+	if (!answerEl) return undefined;
+	const raw = (answerEl.textContent ?? "")
+		.replace(/\r\n/g, "\n")
+		.replace(/[ \t]+/g, " ")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+	if (!raw) return undefined;
+	return raw.length <= maxLen ? raw : raw.slice(0, maxLen).trim();
 }
 
 export class FlashcardsGlossaryDecorator {

@@ -36,6 +36,11 @@ export interface TooltipControllerDeps {
 	) => void;
 	onAskInSideChat?: (slug: string, trigger: PluginInlineDecoratorEvent) => void;
 	canAskInSideChat?: () => boolean;
+	onQuickAsk?: (
+		slug: string,
+		candidateSlugs: string[],
+		trigger: PluginInlineDecoratorEvent,
+	) => void;
 	getLabels?: () => Readonly<GlossaryUiLabels>;
 	onSustainedHover(slug: string): void;
 	now?: () => number;
@@ -497,7 +502,8 @@ export class GlossaryTooltipController {
 		const actions = document.createElement("div");
 		actions.className = "cg-tooltip-actions";
 
-		if (this.deps.onAskInSideChat && this.deps.canAskInSideChat?.() !== false) {
+		const canSideChat = Boolean(this.deps.onAskInSideChat && this.deps.canAskInSideChat?.() !== false);
+		if (canSideChat) {
 			const askBtn = document.createElement("button");
 			askBtn.type = "button";
 			askBtn.className = "cg-btn cg-btn--xs";
@@ -510,6 +516,20 @@ export class GlossaryTooltipController {
 				this.deps.onAskInSideChat?.(slugToAsk, trigger);
 			});
 			actions.appendChild(askBtn);
+		} else if (this.deps.onQuickAsk) {
+			const quickAskBtn = document.createElement("button");
+			quickAskBtn.type = "button";
+			quickAskBtn.className = "cg-btn cg-btn--xs";
+			quickAskBtn.setAttribute("data-action", "quick-ask");
+			quickAskBtn.textContent = labels.quickAsk;
+			quickAskBtn.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				const slugToAsk = this.activeSlug ?? entry.slug;
+				const candidates = [...this.activeCandidateSlugs];
+				this.closeImmediate();
+				this.deps.onQuickAsk?.(slugToAsk, candidates, trigger);
+			});
+			actions.appendChild(quickAskBtn);
 		}
 
 		const muteBtn = document.createElement("button");

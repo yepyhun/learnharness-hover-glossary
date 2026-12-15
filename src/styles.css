@@ -254,6 +254,12 @@
 	outline-offset: 2px;
 }
 
+.cg-btn:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+	transform: none;
+}
+
 .cg-btn--primary {
 	background: var(--lh-accent, #2563eb);
 	border-color: var(--lh-accent, #2563eb);
@@ -449,6 +455,103 @@
 	font-size: 12px;
 	color: var(--muted-foreground, #6b7280);
 	overflow-wrap: anywhere;
+}
+
+/* ─── Inline Quick Ask Panel (Non-Chat Routes) ──────────────────────────────── */
+
+.cg-quick-ask {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	background: color-mix(in srgb, var(--lh-accent, #3b82f6) 4%, var(--card, transparent));
+	border-color: color-mix(in srgb, var(--lh-accent, #3b82f6) 35%, var(--border, rgba(128, 128, 128, 0.25)));
+}
+
+.cg-qa-messages {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 280px;
+	overflow-y: auto;
+	padding-right: 2px;
+	min-width: 0;
+}
+
+.cg-qa-msg {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px;
+	border-radius: calc(var(--radius, 8px) - 1px);
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+	font-size: 13px;
+	line-height: 1.45;
+	min-width: 0;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+}
+
+.cg-qa-msg--user {
+	align-self: flex-end;
+	max-width: 88%;
+	background: color-mix(in srgb, var(--lh-accent, #3b82f6) 14%, var(--card, transparent));
+	border-color: color-mix(in srgb, var(--lh-accent, #3b82f6) 35%, transparent);
+	color: var(--foreground, inherit);
+}
+
+.cg-qa-msg--assistant {
+	align-self: stretch;
+	background: var(--card, transparent);
+	color: var(--foreground, inherit);
+}
+
+.cg-qa-msg-body {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.cg-qa-msg-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding-top: 6px;
+	border-top: 1px solid var(--border, rgba(128, 128, 128, 0.14));
+	flex-wrap: wrap;
+}
+
+.cg-qa-model {
+	font-size: 11px;
+	color: var(--muted-foreground, #6b7280);
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.cg-qa-status {
+	font-size: 12px;
+	color: var(--muted-foreground, #6b7280);
+	padding: 4px 2px;
+}
+
+.cg-qa-composer {
+	display: flex;
+	align-items: flex-end;
+	gap: 8px;
+	min-width: 0;
+}
+
+.cg-qa-input {
+	flex: 1 1 auto;
+	min-height: 44px;
+	max-height: 140px;
+	line-height: 1.4;
+}
+
+.cg-qa-send {
+	align-self: flex-end;
+	min-height: 32px;
 }
 
 /* ─── Edit Form ─────────────────────────────────────────────────────────────── */

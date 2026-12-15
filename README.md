@@ -2,8 +2,8 @@
 
 **Language-agnostic inline concept highlighting, instant hover definitions, rich detail drawers, direct side-chat jump, automatic background extraction, and lookup analytics — engineered with zero runtime dependencies.**
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-blue)](./manifest.json)
-[![Tests](https://img.shields.io/badge/tests-104%20passing-brightgreen)](./tests)
+[![Version](https://img.shields.io/badge/version-v1.5.0-blue)](./manifest.json)
+[![Tests](https://img.shields.io/badge/tests-113%20passing-brightgreen)](./tests)
 [![Dependencies](https://img.shields.io/badge/runtime%20deps-0-success)](./package.json)
 [![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.8.0%2B-purple)](https://github.com/amosblomqvist/learnharness)
 [![License](https://img.shields.io/badge/license-MPL--2.0-orange)](./LICENSE)
@@ -17,7 +17,7 @@ Dense technical and scientific study sessions introduce dozens of acronyms, path
 **Hover Glossary** (`concept-glossary`) turns every settled LearnHarness conversation into a living, self-updating reference layer:
 
 - **Zero friction while reading:** Hover any underlined term for a crisp, scannable definition — no tab switching, no lost scroll position.
-- **One click deeper:** Click to open the full Detail Drawer (course-grouped notes, ordered process steps, clickable source chats) or hit **`Ask about it`** to jump straight into a contextual side-chat.
+- **One click deeper:** Click to open the full Detail Drawer (course-grouped notes, ordered process steps, clickable source chats), hit **`Ask about it`** on `/chat/*` routes to jump into side-chat, or use **`Quick Ask`** on non-chat routes (such as Flashcards) for an inline multi-turn mini-chat with 1-click **`Append to notes`**.
 - **Zero manual upkeep:** Automatically seeds terms from your knowledge graph and extracts new concepts and multi-step processes in the background — in whatever language you study.
 - **Spoiler-safe by design:** Highlights only settled prose (`teaching:settled`, `practice:settled`) and revealed Flashcards answer containers (`.fc-root .fc-answer`), never leaking answers during active questions, prompts (`teaching:prompt`, `practice:prompt`), or flashcard fronts.
 
@@ -31,7 +31,7 @@ Dense technical and scientific study sessions introduce dozens of acronyms, path
 | Capability | What It Does | Key Engineering Detail |
 | :--- | :--- | :--- |
 | **Two-Tier Hover & Drawer UI** | Crisp hover tooltip + full Detail Drawer on click | `<= 140` char essence (`<= 180` with acronym expansion), 6-line cap, `320px` auto-height |
-| **1-Click Side-Chat Jump** | Quotes the hovered/viewed term directly into side-chat | Works on `/chat/*` routes via **`Ask about it`** / **`Ask in side-chat`** |
+| **1-Click Side-Chat & Inline Quick Ask (`v1.5.0`)** | Quotes terms into side-chat on `/chat/*`, or opens inline multi-turn Quick Ask mini-chat on non-chat routes (e.g., Flashcards) | Grounded in entry + spoiler-safe revealed `.fc-answer` context, keyboard-shortcut isolated, 1-click **`Append to notes`** |
 | **Language-Agnostic Matcher** | Highlights canonical terms, aliases, codes & inflections | 2-pass Dual Trie (`O(N)`, `< 1ms/msg`), `O(K log K)` segment tree for dense matches (`> 64`), 0 language regexes |
 | **Spoiler-Safe Scopes & Flashcards (`v1.4.0`)** | Suppresses highlights during active prompts & highlights revealed Flashcard answers | Matches `teaching:settled`, `practice:settled`, and `.fc-root .fc-answer` only; interaction-layer popup host portaling + language-agnostic deck/heading course-tag disambiguation |
 | **Chunked Background Extraction** | Extracts concepts & processes from chats & side-chats | 3-stage pipeline, watermarked `12,000`-char delta batches (up to 6/run, 3 chunks/oversized turn) |
@@ -40,7 +40,7 @@ Dense technical and scientific study sessions introduce dozens of acronyms, path
 | **Crash-Safe Storage & Concurrency** | Protects user glossary data against crashes & races | Atomic writes + `.bak` auto-recovery, corrupt quarantine, optimistic concurrency (`expectedUpdatedAt` + 64-bit fingerprint) |
 | **Silent Lookup Analytics** | Tracks which terms you keep looking up | Sustained hover (`>= 800ms`), `30-min` per-slug cooldown, no mid-hover re-renders, `"Most looked up"` filter (`>= 3`) |
 | **Native Agent Tools** | Lets LearnHarness agents read & update the glossary | Registers `glossary_upsert`, `glossary_search`, `glossary_mute` (sense-aware & ambiguity-safe) for `teacher`, `prober`, and `practice` |
-| **Zero-Rebuild i18n** | Customizes all 31 UI labels via JSON | `<plugin-data-dir>/locale.json` with fail-closed fallback to English defaults |
+| **Zero-Rebuild i18n** | Customizes all 38 UI labels via JSON | `<plugin-data-dir>/locale.json` with fail-closed fallback to English defaults |
 
 ---
 
@@ -55,20 +55,21 @@ flowchart LR
     Store -->|"glossary.updated"| Index["Frontend Glossary Index"]
     Index --> Matcher["2-Pass Dual Trie Matcher (O(N) + Segment Tree)"]
     Matcher -->|"Settled Scopes Only"| Prose["Inline Concept Highlights"]
-    Prose -->|"Hover (>= 800ms)"| Tooltip["Hover Tooltip + Ask About It"]
-    Prose -->|"Click"| Drawer["Detail Drawer (Notes, Steps, Sources)"]
+    Prose -->|"Hover (>= 800ms)"| Tooltip["Hover Tooltip + Ask / Quick Ask"]
+    Prose -->|"Click"| Drawer["Detail Drawer (Notes, Quick Ask, Steps, Sources)"]
     Tooltip -->|"30-min Cooldown"| Store
     Drawer -->|"Optimistic Concurrency Edit"| Store
 ```
 
 ---
 
-## Key Features (`v1.4.0`)
+## Key Features (`v1.5.0`)
 
-### 1. Inline Concept Highlights, Flashcards Answer Support, Multi-Sense Previews & Detail Drawers
+### 1. Inline Concept Highlights, Quick Ask Mini-Chat, Flashcards Support & Detail Drawers
+- **Inline Multi-Turn Quick Ask & 1-Click Append to Notes (`v1.5.0`):** On non-chat routes (such as Flashcards or the Glossary Overview), **`Quick Ask`** appears in both the hover tooltip and Detail Drawer (while **`Ask about it`** / **`Ask in side-chat`** remain unchanged on `/chat/*` routes). Clicking **`Quick Ask`** opens an inline multi-turn mini-chat grounded in the active entry's summary, matching course notes, process steps, and spoiler-safe revealed Flashcards answer context (`.fc-answer` only — never card fronts). Keyboard input inside the composer is isolated so typing never triggers underlying Flashcards review hotkeys, and every assistant reply offers 1-click **`Append to notes`** to merge useful explanations losslessly into Detailed Notes.
 - **Spoiler-Free Flashcards Answer Support (`v1.4.0`):** Automatically decorates revealed Flashcards answer containers (`.fc-root .fc-answer`, covering both review and preview cards) without touching card fronts, questions, or controls. Infers course context language-agnostically from nearby deck/heading labels against loaded glossary `courseTags` for accurate polysemy disambiguation, and portals hover tooltips into the active interaction layer's `[data-interaction-popup-host]` so popovers stay clickable above modals and drawers.
 - **Hover Tooltip & Multi-Sense Switcher (`v1.3.0`):** Displays a standalone canonical hover essence (targeting `<= 140` chars on regular terms, up to `180` chars when expanding acronyms/abbreviations) in a clean `320px` auto-height popover with a 6-line clamp. When multiple senses or colliding aliases share a surface term, a compact pill switcher lets you flip between meanings in place (resetting dwell timers and scoping Mute/Ask actions to the selected sense), and clicking the tooltip title or `+N` overflow jumps straight into the Detail Drawer.
-- **Direct Side-Chat Jump & Quick Mute:** Every tooltip footer offers a 1-click **`Ask about it`** button (attaching the quoted term to an empty side-chat composer on `/chat/*` routes) and **`Mute`** to hide terms you already know.
+- **Direct Side-Chat Jump & Quick Mute:** Every tooltip footer offers a 1-click **`Ask about it`** button on `/chat/*` routes (or **`Quick Ask`** on non-chat routes) and **`Mute`** to hide terms you already know.
 - **Click Detail Drawer:** Clicking any underlined term opens the full Detail Drawer with an optional sibling sense switcher, optional **`Sense / context label`** qualifier, and clear sections:
   - **`Summary`** — canonical quick essence
   - **`Detailed Notes`** — broader domain identity + course-tagged Markdown notes (up to `2,000` chars per course, `20` courses per term)
@@ -132,7 +133,7 @@ npm test
 
 ## Localization (Optional)
 
-Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset of the 31 supported UI keys. Missing, invalid, or unknown keys fall back silently to English defaults:
+Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset of the 38 supported UI keys. Missing, invalid, or unknown keys fall back silently to English defaults:
 
 ```json
 {
@@ -166,7 +167,14 @@ Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset o
   "emptyState": "No concepts yet. Study a session or add your first concept.",
   "otherMeanings": "Other meanings",
   "senseLabelField": "Sense / context label",
-  "senseDisambiguateHint": "Optional short qualifier when a term has multiple meanings"
+  "senseDisambiguateHint": "Optional short qualifier when a term has multiple meanings",
+  "quickAsk": "Quick Ask",
+  "quickAskPlaceholder": "Ask a quick question about this concept...",
+  "quickAskSend": "Send",
+  "quickAskThinking": "Thinking...",
+  "quickAskAppendNote": "Append to notes",
+  "quickAskAppended": "Appended",
+  "quickAskError": "Could not get an answer."
 }
 ```
 
@@ -176,7 +184,7 @@ Create `<plugin-data-dir>/locale.json` next to `glossary.json` with any subset o
 
 - **Zero External Runtime Dependencies:** `package.json` declares `"dependencies": {}`, and `scripts/build.mjs` runs `assertZeroExternalDeps` against esbuild metafiles on every build (allowing only Node built-ins `node:fs`, `node:path`, `node:crypto` in `backend.cjs` and zero external imports in `main.js`).
 - **Prototype-Pollution & Path-Traversal Hardening:** Rejects `__proto__`, `constructor`, and `prototype` keys; refuses symlinks in both storage (`glossary.json` / `.bak` / `locale.json`) and local plugin installation (`scripts/install-plugin-local.mjs`).
-- **104 Automated Tests Across 7 Suites:** Covers end-to-end polysemy & lifecycle flows (`e2e`), chunked extraction & enriched context (`extractor`), spoiler-free Flashcards `.fc-answer` decoration & course-tag inference (`flashcards-decorator`), DOM/tooltip/drawer sense-switcher & popup-host portaling UI (`frontend`), Multi-Hit Dual-Trie & dense segment-tree matching (`matcher`), polysemy guards/crash recovery/concurrency/bloat prevention (`store`), and sense-aware agent tool contracts (`tools`).
+- **113 Automated Tests Across 8 Suites:** Covers end-to-end polysemy & lifecycle flows (`e2e`), chunked extraction & enriched context (`extractor`), spoiler-free Flashcards `.fc-answer` decoration & course-tag inference (`flashcards-decorator`), DOM/tooltip/drawer sense-switcher & popup-host portaling UI (`frontend`), Multi-Hit Dual-Trie & dense segment-tree matching (`matcher`), inline Quick Ask validation/grounding/keyboard-isolation & append-to-notes (`quick-ask`), polysemy guards/crash recovery/concurrency/bloat prevention (`store`), and sense-aware agent tool contracts (`tools`).
 
 ---
 

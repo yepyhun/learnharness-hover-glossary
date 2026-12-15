@@ -130,6 +130,13 @@ export interface GlossaryUiLabels {
 	otherMeanings: string;
 	senseLabelField: string;
 	senseDisambiguateHint: string;
+	quickAsk: string;
+	quickAskPlaceholder: string;
+	quickAskSend: string;
+	quickAskThinking: string;
+	quickAskAppendNote: string;
+	quickAskAppended: string;
+	quickAskError: string;
 }
 
 export const DEFAULT_GLOSSARY_LABELS: Readonly<GlossaryUiLabels> = Object.freeze({
@@ -164,6 +171,13 @@ export const DEFAULT_GLOSSARY_LABELS: Readonly<GlossaryUiLabels> = Object.freeze
 	otherMeanings: "Other meanings",
 	senseLabelField: "Sense / context label",
 	senseDisambiguateHint: "Optional short qualifier when a term has multiple meanings",
+	quickAsk: "Quick Ask",
+	quickAskPlaceholder: "Ask a quick question about this concept...",
+	quickAskSend: "Send",
+	quickAskThinking: "Thinking...",
+	quickAskAppendNote: "Append to notes",
+	quickAskAppended: "Appended",
+	quickAskError: "Could not get an answer.",
 });
 
 export interface GlossaryIndexResponse {

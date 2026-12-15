@@ -4,7 +4,7 @@
  * Zero external runtime dependencies: erased completely at bundle time.
  */
 declare module "learnharness-plugin-api" {
-	export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+	export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	export type PluginCleanup = () => void | Promise<void>;
 	export type PluginAgentKind = "prober" | "teacher" | "practice";
 	export type PluginCallPurpose = "user" | "background";

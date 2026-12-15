@@ -13,6 +13,15 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
+	QUICK_ASK_MAX_CARD_CONTEXT_LEN,
+	QUICK_ASK_MAX_COURSE_TAG_LEN,
+	QUICK_ASK_MAX_HISTORY_TURNS,
+	QUICK_ASK_MAX_QUESTION_LEN,
+	QUICK_ASK_MAX_TURN_LEN,
+	type QuickAskResponse,
+	type QuickAskTurn,
+} from "./quick-ask.ts";
+import {
 	DEFAULT_GLOSSARY_LABELS,
 	MAX_QUICK_SUMMARY_LEN,
 	MAX_SENSE_LABEL_LEN,
@@ -68,11 +77,37 @@ export interface DetailSurfaceOptions {
 	getIndexItem?: (slug: string) => GlossaryIndexItem | undefined;
 	createNew?: boolean;
 	initialEdit?: boolean;
+	focusQuickAsk?: boolean;
+	cardContext?: string;
+	activeCourseTag?: string;
 	trigger?: PluginInlineDecoratorEvent;
 	signal?: AbortSignal;
 	labels?: Readonly<GlossaryUiLabels>;
 	recordLookup(slug: string): void;
 	onMutated?: () => void;
+}
+
+interface QuickAskMessageItem {
+	id: number;
+	role: "user" | "assistant";
+	text: string;
+	modelLabel?: string;
+	appended?: boolean;
+	appending?: boolean;
+	appendError?: string;
+}
+
+function resolveActiveCourseTag(
+	entry: GlossaryEntry,
+	preferredCourseTag?: string,
+): string {
+	const preferred = preferredCourseTag?.trim();
+	if (preferred) return preferred.slice(0, QUICK_ASK_MAX_COURSE_TAG_LEN);
+	const firstDetailTag = entry.detailsByCourse[0]?.courseTag?.trim();
+	if (firstDetailTag) return firstDetailTag.slice(0, QUICK_ASK_MAX_COURSE_TAG_LEN);
+	const firstSourceTag = entry.sources.find((s) => s.courseTag?.trim())?.courseTag?.trim();
+	if (firstSourceTag) return firstSourceTag.slice(0, QUICK_ASK_MAX_COURSE_TAG_LEN);
+	return "General";
 }
 
 function readLiveSourceMessageId(
@@ -123,6 +158,14 @@ export function openDetailSurface(
 	let loading = !options.createNew;
 	let errorMessage = "";
 	let loadSeq = 0;
+	let quickAskOpen = options.focusQuickAsk === true;
+	let shouldFocusQuickAskInput = options.focusQuickAsk === true;
+	let quickAskMessages: QuickAskMessageItem[] = [];
+	let quickAskDraft = "";
+	let quickAskPending = false;
+	let quickAskError = "";
+	let quickAskSeq = 0;
+	let quickAskMsgId = 0;
 	let activeMountHandles: Array<{ dispose(): void }> = [];
 
 	const disposeChildren = () => {
@@ -156,6 +199,11 @@ export function openDetailSurface(
 					editing = false;
 					confirmDelete = false;
 					errorMessage = "";
+					quickAskMessages = [];
+					quickAskDraft = "";
+					quickAskPending = false;
+					quickAskError = "";
+					quickAskSeq++;
 				}
 				if (currentEntry) {
 					handleRef?.update({ title: currentEntry.term });
@@ -356,18 +404,35 @@ export function openDetailSurface(
 				});
 			});
 			actionBar.appendChild(askBtn);
-		} else if (entry.sources[0]?.chatId) {
-			const firstChatId = entry.sources[0].chatId;
-			const openSessionBtn = document.createElement("button");
-			openSessionBtn.type = "button";
-			openSessionBtn.className = "cg-btn cg-btn--primary";
-			openSessionBtn.setAttribute("data-action", "open-source-session");
-			openSessionBtn.textContent = labels.openSourceChat;
-			openSessionBtn.addEventListener("click", () => {
-				handleRef?.dispose();
-				ctx.app.openSession(firstChatId);
+		} else {
+			const quickAskBtn = document.createElement("button");
+			quickAskBtn.type = "button";
+			quickAskBtn.className = "cg-btn cg-btn--primary";
+			quickAskBtn.setAttribute("data-action", "quick-ask");
+			quickAskBtn.setAttribute("aria-expanded", String(quickAskOpen));
+			quickAskBtn.textContent = labels.quickAsk;
+			quickAskBtn.addEventListener("click", () => {
+				quickAskOpen = !quickAskOpen;
+				if (quickAskOpen) {
+					shouldFocusQuickAskInput = true;
+				}
+				render(container, signal);
 			});
-			actionBar.appendChild(openSessionBtn);
+			actionBar.appendChild(quickAskBtn);
+
+			if (entry.sources[0]?.chatId) {
+				const firstChatId = entry.sources[0].chatId;
+				const openSessionBtn = document.createElement("button");
+				openSessionBtn.type = "button";
+				openSessionBtn.className = "cg-btn";
+				openSessionBtn.setAttribute("data-action", "open-source-session");
+				openSessionBtn.textContent = labels.openSourceChat;
+				openSessionBtn.addEventListener("click", () => {
+					handleRef?.dispose();
+					ctx.app.openSession(firstChatId);
+				});
+				actionBar.appendChild(openSessionBtn);
+			}
 		}
 
 		const muteBtn = document.createElement("button");
@@ -452,6 +517,250 @@ export function openDetailSurface(
 			errEl.className = "cg-form-error";
 			errEl.textContent = errorMessage;
 			root.appendChild(errEl);
+		}
+
+		// Inline Quick Ask panel (non-chat routes only, e.g. Flashcards / Overview)
+		if (!onChatPage && quickAskOpen) {
+			const qaSec = document.createElement("section");
+			qaSec.className = "cg-surface-section cg-quick-ask";
+			qaSec.setAttribute("data-section", "quick-ask");
+
+			const qaHeading = document.createElement("h3");
+			qaHeading.className = "cg-surface-section-title";
+			qaHeading.textContent = labels.quickAsk;
+			qaSec.appendChild(qaHeading);
+
+			if (quickAskMessages.length > 0 || quickAskPending) {
+				const messagesEl = document.createElement("div");
+				messagesEl.className = "cg-qa-messages";
+				messagesEl.setAttribute("data-testid", "quick-ask-messages");
+
+				for (const msg of quickAskMessages) {
+					const msgEl = document.createElement("div");
+					msgEl.className =
+						msg.role === "user" ? "cg-qa-msg cg-qa-msg--user" : "cg-qa-msg cg-qa-msg--assistant";
+					msgEl.setAttribute("data-role", msg.role);
+
+					const bodyEl = document.createElement("div");
+					bodyEl.className = "cg-qa-msg-body";
+					if (msg.role === "assistant" && typeof ctx.ui?.mountMarkdown === "function") {
+						const mdHandle = ctx.ui.mountMarkdown(bodyEl, { text: msg.text }, { signal });
+						activeMountHandles.push(mdHandle);
+					} else {
+						bodyEl.textContent = msg.text;
+					}
+					msgEl.appendChild(bodyEl);
+
+					if (msg.role === "assistant") {
+						const footerEl = document.createElement("div");
+						footerEl.className = "cg-qa-msg-footer";
+
+						if (msg.modelLabel) {
+							const modelEl = document.createElement("span");
+							modelEl.className = "cg-qa-model";
+							modelEl.textContent = msg.modelLabel;
+							footerEl.appendChild(modelEl);
+						}
+
+						const appendBtn = document.createElement("button");
+						appendBtn.type = "button";
+						appendBtn.className = "cg-btn cg-btn--xs";
+						appendBtn.setAttribute("data-action", "append-quick-ask-note");
+						appendBtn.textContent = msg.appended ? labels.quickAskAppended : labels.quickAskAppendNote;
+						appendBtn.disabled = Boolean(msg.appended || msg.appending);
+						appendBtn.addEventListener("click", async () => {
+							if (signal.aborted || msg.appended || msg.appending || !currentEntry) return;
+							const liveEntry = currentEntry;
+							const targetCourseTag = resolveActiveCourseTag(liveEntry, options.activeCourseTag);
+							msg.appending = true;
+							msg.appendError = undefined;
+							render(container, signal);
+							try {
+								const payload: GlossaryUpsertInput = {
+									slug: liveEntry.slug,
+									term: liveEntry.term,
+									...(liveEntry.senseLabel ? { senseLabel: liveEntry.senseLabel } : {}),
+									kind: liveEntry.kind,
+									quickSummary: liveEntry.quickSummary,
+									summaryOrigin: "user",
+									preserveExistingSummary: true,
+									courseTag: targetCourseTag,
+									detail: msg.text,
+								};
+								const res = await ctx.call<{ entry?: GlossaryEntry }>("glossary.upsert", payload);
+								if (signal.aborted) return;
+								if (res?.entry) {
+									currentEntry = res.entry;
+								}
+								msg.appending = false;
+								msg.appended = true;
+								options.onMutated?.();
+								render(container, signal);
+							} catch (err) {
+								if (signal.aborted) return;
+								msg.appending = false;
+								msg.appendError =
+									err instanceof Error && err.message ? err.message : labels.quickAskError;
+								render(container, signal);
+							}
+						});
+						footerEl.appendChild(appendBtn);
+						msgEl.appendChild(footerEl);
+
+						if (msg.appendError) {
+							const appendErrEl = document.createElement("p");
+							appendErrEl.className = "cg-form-error";
+							appendErrEl.textContent = msg.appendError;
+							msgEl.appendChild(appendErrEl);
+						}
+					}
+
+					messagesEl.appendChild(msgEl);
+				}
+
+				if (quickAskPending) {
+					const statusEl = document.createElement("div");
+					statusEl.className = "cg-qa-status";
+					statusEl.setAttribute("data-testid", "quick-ask-loading");
+					statusEl.textContent = labels.quickAskThinking;
+					messagesEl.appendChild(statusEl);
+				}
+
+				qaSec.appendChild(messagesEl);
+			}
+
+			if (quickAskError) {
+				const qaErrEl = document.createElement("p");
+				qaErrEl.className = "cg-form-error";
+				qaErrEl.setAttribute("data-testid", "quick-ask-error");
+				qaErrEl.textContent = quickAskError;
+				qaSec.appendChild(qaErrEl);
+			}
+
+			const composer = document.createElement("div");
+			composer.className = "cg-qa-composer";
+
+			const qaInput = document.createElement("textarea");
+			qaInput.className = "cg-textarea cg-qa-input";
+			qaInput.rows = 2;
+			qaInput.maxLength = QUICK_ASK_MAX_QUESTION_LEN;
+			qaInput.placeholder = labels.quickAskPlaceholder;
+			qaInput.value = quickAskDraft;
+			qaInput.disabled = quickAskPending;
+			qaInput.setAttribute("data-testid", "quick-ask-input");
+			qaInput.setAttribute("aria-label", labels.quickAsk);
+
+			const sendBtn = document.createElement("button");
+			sendBtn.type = "button";
+			sendBtn.className = "cg-btn cg-btn--primary cg-qa-send";
+			sendBtn.setAttribute("data-action", "quick-ask-send");
+			sendBtn.textContent = quickAskPending ? labels.quickAskThinking : labels.quickAskSend;
+			sendBtn.disabled = quickAskPending || !quickAskDraft.trim();
+
+			const submitQuickAsk = async () => {
+				if (signal.aborted || quickAskPending || !currentEntry) return;
+				const question = quickAskDraft.trim();
+				if (!question) return;
+
+				const liveEntry = currentEntry;
+				const history: QuickAskTurn[] = quickAskMessages
+					.slice(-QUICK_ASK_MAX_HISTORY_TURNS)
+					.map((m) => ({
+						role: m.role,
+						text: m.text.slice(0, QUICK_ASK_MAX_TURN_LEN),
+					}));
+				const courseTag = resolveActiveCourseTag(liveEntry, options.activeCourseTag);
+				const cardContext = options.cardContext?.trim();
+
+				const userMsg: QuickAskMessageItem = {
+					id: ++quickAskMsgId,
+					role: "user",
+					text: question,
+				};
+				quickAskMessages.push(userMsg);
+				quickAskDraft = "";
+				quickAskError = "";
+				quickAskPending = true;
+				const reqSeq = ++quickAskSeq;
+				render(container, signal);
+
+				try {
+					const res = await ctx.call<QuickAskResponse>("glossary.quickAsk", {
+						slug: liveEntry.slug,
+						question: question.slice(0, QUICK_ASK_MAX_QUESTION_LEN),
+						...(courseTag ? { courseTag: courseTag.slice(0, QUICK_ASK_MAX_COURSE_TAG_LEN) } : {}),
+						...(cardContext
+							? { cardContext: cardContext.slice(0, QUICK_ASK_MAX_CARD_CONTEXT_LEN) }
+							: {}),
+						...(history.length > 0 ? { history } : {}),
+					});
+					if (signal.aborted || reqSeq !== quickAskSeq) return;
+					const answer = typeof res?.answer === "string" ? res.answer.trim() : "";
+					if (!answer) {
+						throw new Error(labels.quickAskError);
+					}
+					quickAskMessages.push({
+						id: ++quickAskMsgId,
+						role: "assistant",
+						text: answer,
+						...(res.modelLabel ? { modelLabel: res.modelLabel } : {}),
+					});
+					quickAskPending = false;
+					shouldFocusQuickAskInput = true;
+					render(container, signal);
+				} catch (err) {
+					if (signal.aborted || reqSeq !== quickAskSeq) return;
+					// Restore draft and drop failed trailing user turn for clean retry
+					const last = quickAskMessages[quickAskMessages.length - 1];
+					if (last && last.id === userMsg.id) {
+						quickAskMessages.pop();
+					}
+					quickAskDraft = question;
+					quickAskPending = false;
+					quickAskError =
+						err instanceof Error && err.message ? err.message : labels.quickAskError;
+					shouldFocusQuickAskInput = true;
+					render(container, signal);
+				}
+			};
+
+			// Critical keyboard guard: prevent Flashcards review shortcuts (Space, 1-4, etc.)
+			// while still allowing Escape to bubble and close the drawer.
+			const stopNonEscapeKey = (ev: Event) => {
+				const keyEv = ev as KeyboardEvent;
+				if (keyEv.key === "Escape") return;
+				keyEv.stopPropagation();
+			};
+			qaInput.addEventListener("keyup", stopNonEscapeKey);
+			qaInput.addEventListener("keypress", stopNonEscapeKey);
+			qaInput.addEventListener("keydown", (ev) => {
+				const keyEv = ev as KeyboardEvent;
+				if (keyEv.key === "Escape") return;
+				keyEv.stopPropagation();
+				if (keyEv.key === "Enter" && !keyEv.shiftKey && !keyEv.isComposing) {
+					keyEv.preventDefault();
+					void submitQuickAsk();
+				}
+			});
+
+			qaInput.addEventListener("input", () => {
+				quickAskDraft = qaInput.value;
+				sendBtn.disabled = quickAskPending || !quickAskDraft.trim();
+			});
+
+			sendBtn.addEventListener("click", () => {
+				void submitQuickAsk();
+			});
+
+			composer.appendChild(qaInput);
+			composer.appendChild(sendBtn);
+			qaSec.appendChild(composer);
+			root.appendChild(qaSec);
+
+			if (shouldFocusQuickAskInput && !quickAskPending) {
+				shouldFocusQuickAskInput = false;
+				qaInput.focus?.();
+			}
 		}
 
 		// Tier 1: Compact Summary (hover essence)
@@ -654,6 +963,8 @@ export function openDetailSurface(
 					loadSense(options.slug, container, signal);
 				}
 				return () => {
+					quickAskSeq++;
+					quickAskPending = false;
 					signal.removeEventListener("abort", detachBackdrop);
 					detachBackdrop();
 					currentRootEl = null;

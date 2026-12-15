@@ -64,6 +64,7 @@ const THINKING_RANK: Record<ThinkingLevel, number> = {
 	medium: 3,
 	high: 4,
 	xhigh: 5,
+	max: 6,
 };
 
 export interface ResolvedModel {
