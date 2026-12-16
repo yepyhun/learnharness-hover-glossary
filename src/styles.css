@@ -10,6 +10,10 @@
 	cursor: help;
 }
 
+.lh-plugin-inline-decorator[data-plugin-decorator^="concept-glossary/"][data-cg-group-hover="1"] {
+	--lh-decorator-underline-color: var(--lh-decorator-underline-hover-color, var(--lh-accent, var(--primary, #3b82f6)));
+}
+
 /* ─── Portaled Hover Tooltip (z-index: 80) ──────────────────────────────────── */
 
 .cg-tooltip {

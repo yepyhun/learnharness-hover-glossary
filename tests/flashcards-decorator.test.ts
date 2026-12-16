@@ -12,8 +12,12 @@ import {
 	FlashcardsGlossaryDecorator,
 	GLOSSARY_DECORATOR_QUALIFIED_ID,
 	GLOSSARY_SLUG_ATTR,
+	GROUP_HOVER_ATTR,
 	INLINE_DECORATOR_CLASS,
+	MATCHED_TEXT_ATTR,
+	MATCH_GROUP_ATTR,
 	collectKnownCourseTags,
+	extractCardContextFromElement,
 	inferCourseTagsForAnswer,
 	matchCourseTagsFromTexts,
 	unwrapElement,
@@ -1266,5 +1270,650 @@ test("Flashcards real-DOM edge cases: strict vs abbrev ranking, abbrev token ded
 		} finally {
 			dispose();
 		}
+	});
+});
+
+test("Trap 1: Cross-inline-element matching wraps linked spans across transparent inline tags without splitting semantics", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({
+				slug: "reflective-listening",
+				term: "Reflective listening",
+				quickSummary: "Mirroring back a speaker's meaning to verify understanding.",
+			}),
+			makeEntry({
+				slug: "listening",
+				term: "Listening",
+				quickSummary: "General auditory attention.",
+			}),
+			makeEntry({
+				slug: "resist-righting-reflex",
+				term: "Resist the righting reflex",
+				quickSummary: "Avoid prematurely fixing a patient's problem during counseling.",
+			}),
+			makeEntry({
+				slug: "sbar-protocol",
+				term: "SBAR protocol",
+				quickSummary: "Structured clinical handoff framework: Situation, Background, Assessment, Recommendation.",
+			}),
+			makeEntry({
+				slug: "understand",
+				term: "Understand",
+				quickSummary: "Explore patient motivations empathetically.",
+			}),
+		];
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-review-surface">
+				<div class="fc-answer">
+					<ul>
+						<li id="li-rl"><strong>R</strong>eflective listening</li>
+						<li id="li-rr"><strong>R</strong>esist the righting reflex</li>
+						<li id="li-sbar"><strong>SBAR</strong> <em>protocol</em></li>
+						<li id="li-nested"><strong><em>U</em></strong>nderstand</li>
+						<li id="li-partial"><strong>Note: R</strong>esist the righting reflex</li>
+						<li id="li-shared"><strong>R</strong>eflective listening uses SBAR <em>protocol</em></li>
+						<li id="li-single">Plain Listening in one node.</li>
+					</ul>
+				</div>
+			</div>
+		`;
+
+		const indexItems = entries.map(toIndexItem);
+		const matcher = createGlossaryMatcher(indexItems);
+		const decorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => matcher,
+			onEnter: () => undefined,
+			onLeave: () => undefined,
+			onActivate: () => undefined,
+			rootDocument: dom.document,
+		});
+		decorator.updateIndex(indexItems);
+
+		try {
+			// 1. <strong>R</strong>eflective listening beats shorter "Listening"
+			const rlSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-rl span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(rlSpans.length, 2, "Expected 2 linked segments across <strong> boundary");
+			assert.deepEqual(
+				rlSpans.map((s) => s.textContent),
+				["R", "eflective listening"],
+			);
+			const rlGroup = rlSpans[0]!.getAttribute("data-cg-match-group");
+			assert.ok(rlGroup && /^\d+$/.test(rlGroup), "Expected numeric data-cg-match-group");
+			for (const s of rlSpans) {
+				assert.equal(s.getAttribute("data-decorator-key"), "reflective-listening");
+				assert.equal(s.getAttribute(GLOSSARY_SLUG_ATTR), "reflective-listening");
+				assert.equal(s.getAttribute("data-cg-match-group"), rlGroup);
+				assert.equal(s.getAttribute("data-cg-matched-text"), "Reflective listening");
+				assert.equal(s.className, INLINE_DECORATOR_CLASS);
+				assert.equal(s.getAttribute("data-plugin-decorator"), GLOSSARY_DECORATOR_QUALIFIED_ID);
+			}
+
+			// 2. <strong>R</strong>esist the righting reflex
+			const rrSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-rr span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(rrSpans.length, 2);
+			assert.deepEqual(
+				rrSpans.map((s) => s.textContent),
+				["R", "esist the righting reflex"],
+			);
+			assert.equal(rrSpans[0]!.getAttribute("data-decorator-key"), "resist-righting-reflex");
+			assert.equal(rrSpans[0]!.getAttribute("data-cg-match-group"), rrSpans[1]!.getAttribute("data-cg-match-group"));
+
+			// 3. <strong>SBAR</strong> <em>protocol</em> wraps interior whitespace too (3 segments)
+			const sbarSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-sbar span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(sbarSpans.length, 3, "Interior whitespace slice must also be wrapped to prevent gaps/flicker");
+			assert.deepEqual(
+				sbarSpans.map((s) => s.textContent),
+				["SBAR", " ", "protocol"],
+			);
+			const sbarGroup = sbarSpans[0]!.getAttribute("data-cg-match-group");
+			assert.ok(sbarGroup && /^\d+$/.test(sbarGroup));
+			for (const s of sbarSpans) {
+				assert.equal(s.getAttribute("data-decorator-key"), "sbar-protocol");
+				assert.equal(s.getAttribute("data-cg-match-group"), sbarGroup);
+				assert.equal(s.getAttribute("data-cg-matched-text"), "SBAR protocol");
+			}
+
+			// 4. Nested <strong><em>U</em></strong>nderstand
+			const nestedSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-nested span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(nestedSpans.length, 2);
+			assert.deepEqual(
+				nestedSpans.map((s) => s.textContent),
+				["U", "nderstand"],
+			);
+			assert.equal(nestedSpans[0]!.getAttribute("data-decorator-key"), "understand");
+			assert.equal(
+				nestedSpans[0]!.getAttribute("data-cg-match-group"),
+				nestedSpans[1]!.getAttribute("data-cg-match-group"),
+			);
+
+			// 5. Partial bold prefix: "Note: " stays unwrapped inside <strong>
+			const partialLi = dom.document.querySelector<HTMLElement>("#li-partial")!;
+			const partialSpans = Array.from(
+				partialLi.querySelectorAll<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(partialSpans.length, 2);
+			assert.deepEqual(
+				partialSpans.map((s) => s.textContent),
+				["R", "esist the righting reflex"],
+			);
+			assert.equal(partialLi.querySelector("strong")!.textContent, "Note: R");
+			assert.equal(partialLi.textContent, "Note: Resist the righting reflex");
+
+			// 6. Single text node participating in 2 separate cross-element matches
+			const sharedLi = dom.document.querySelector<HTMLElement>("#li-shared")!;
+			const sharedSpans = Array.from(
+				sharedLi.querySelectorAll<HTMLElement>(`span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(sharedSpans.length, 4);
+			assert.deepEqual(
+				sharedSpans.map((s) => ({
+					text: s.textContent,
+					key: s.getAttribute("data-decorator-key"),
+				})),
+				[
+					{ text: "R", key: "reflective-listening" },
+					{ text: "eflective listening", key: "reflective-listening" },
+					{ text: "SBAR ", key: "sbar-protocol" },
+					{ text: "protocol", key: "sbar-protocol" },
+				],
+			);
+			assert.equal(sharedLi.textContent, "Reflective listening uses SBAR protocol");
+			assert.notEqual(
+				sharedSpans[0]!.getAttribute("data-cg-match-group"),
+				sharedSpans[2]!.getAttribute("data-cg-match-group"),
+			);
+
+			// 7. Single-node match keeps backward-compatible markup (no group or matched-text attrs)
+			const singleSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-single span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(singleSpans.length, 1);
+			assert.equal(singleSpans[0]!.textContent, "Listening");
+			assert.equal(singleSpans[0]!.getAttribute("data-cg-match-group"), null);
+			assert.equal(singleSpans[0]!.getAttribute("data-cg-matched-text"), null);
+		} finally {
+			decorator.dispose();
+		}
+	});
+});
+
+test("Trap 2: Hard boundaries (code, a, br, li, sup, sub) never allow cross-boundary glossary matches", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({ slug: "foobar", term: "foobar", quickSummary: "Synthetic code boundary term." }),
+			makeEntry({
+				slug: "resist-righting-reflex",
+				term: "Resist the righting reflex",
+				quickSummary: "Counseling principle.",
+			}),
+			makeEntry({ slug: "sbar-protocol", term: "SBAR protocol", quickSummary: "Handoff framework." }),
+			makeEntry({ slug: "word1", term: "word1", quickSummary: "Superscript guard term." }),
+			makeEntry({ slug: "h2o", term: "H2O", strictCase: true, quickSummary: "Water molecule." }),
+		];
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-review-surface">
+				<div class="fc-answer">
+					<p id="p-code"><code>foo</code>bar</p>
+					<p id="p-link"><a href="#">R</a>esist the righting reflex</p>
+					<p id="p-br">SBAR<br>protocol</p>
+					<ul id="ul-li"><li>SBAR</li><li>protocol</li></ul>
+					<p id="p-sup">word<sup>1</sup></p>
+					<p id="p-sub">H<sub>2</sub>O</p>
+				</div>
+			</div>
+		`;
+
+		const indexItems = entries.map(toIndexItem);
+		const matcher = createGlossaryMatcher(indexItems);
+		const decorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => matcher,
+			onEnter: () => undefined,
+			onLeave: () => undefined,
+			onActivate: () => undefined,
+			rootDocument: dom.document,
+		});
+		decorator.updateIndex(indexItems);
+
+		try {
+			const answer = dom.document.querySelector(".fc-answer")!;
+			assert.equal(
+				answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length,
+				0,
+				"Hard boundaries must produce 0 cross-boundary glossary decorations",
+			);
+		} finally {
+			decorator.dispose();
+		}
+	});
+});
+
+test("Trap 3: Bit-for-bit innerHTML preservation on unwrapElement() and repeated updateIndex() re-decoration", async () => {
+	await withDom(async (dom) => {
+		const rl = makeEntry({ slug: "reflective-listening", term: "Reflective listening" });
+		const sbar = makeEntry({ slug: "sbar-protocol", term: "SBAR protocol" });
+		const rr = makeEntry({ slug: "resist-righting-reflex", term: "Resist the righting reflex" });
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-review-surface">
+				<div class="fc-answer">
+					<ul>
+						<li><strong>R</strong>eflective listening</li>
+						<li><strong>SBAR</strong> <em>protocol</em></li>
+						<li><strong>Note: R</strong>esist the righting reflex</li>
+					</ul>
+				</div>
+			</div>
+		`;
+
+		const answer = dom.document.querySelector<HTMLElement>(".fc-answer")!;
+		const originalHTML = answer.innerHTML;
+
+		let currentEntries = [toIndexItem(rl), toIndexItem(sbar), toIndexItem(rr)];
+		let currentMatcher = createGlossaryMatcher(currentEntries);
+		const decorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => currentMatcher,
+			onEnter: () => undefined,
+			onLeave: () => undefined,
+			onActivate: () => undefined,
+			rootDocument: dom.document,
+		});
+		decorator.updateIndex(currentEntries);
+
+		assert.ok(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length >= 7);
+
+		// Repeated updateIndex cycles (mute -> restore -> sweep) must remain lossless
+		currentEntries = [toIndexItem({ ...sbar, muted: true }), toIndexItem(rl)];
+		currentMatcher = createGlossaryMatcher(currentEntries);
+		decorator.updateIndex(currentEntries);
+
+		currentEntries = [toIndexItem(rl), toIndexItem(sbar), toIndexItem(rr)];
+		currentMatcher = createGlossaryMatcher(currentEntries);
+		decorator.updateIndex(currentEntries);
+		decorator.sweep();
+
+		// unwrapElement restores bit-for-bit original HTML
+		unwrapElement(answer);
+		assert.equal(answer.innerHTML, originalHTML);
+
+		// Re-decorate and dispose() also restores bit-for-bit original HTML
+		decorator.updateIndex(currentEntries);
+		assert.ok(answer.querySelectorAll(`span[${DOM_DECORATED_ATTR}="1"]`).length >= 7);
+		decorator.dispose();
+		assert.equal(answer.innerHTML, originalHTML);
+	});
+});
+
+test("Trap 4: Group hover continuity, focus+hover overlap, touch guard, single tab stop, and 2nd-segment activation", async () => {
+	await withDom(async (dom) => {
+		const entries = [
+			makeEntry({
+				slug: "resist-righting-reflex",
+				term: "Resist the righting reflex",
+				quickSummary: "Avoid prematurely fixing problems.",
+			}),
+			makeEntry({
+				slug: "sbar-protocol",
+				term: "SBAR protocol",
+				quickSummary: "Structured clinical handoff.",
+			}),
+		];
+
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-review-surface">
+				<div class="fc-answer">
+					<ul>
+						<li id="li-rr"><strong>R</strong>esist the righting reflex</li>
+						<li id="li-ws"><strong> </strong><em>SBAR</em> <span>protocol</span></li>
+					</ul>
+				</div>
+			</div>
+		`;
+
+		let clock = 1000;
+		const enters: Array<{ key: string; matchedText: string; element: HTMLElement; inputType: string }> = [];
+		const leaves: Array<{ key: string; matchedText: string; element: HTMLElement; inputType: string }> = [];
+		const activates: Array<{ key: string; matchedText: string; element: HTMLElement; inputType: string }> = [];
+
+		const indexItems = entries.map(toIndexItem);
+		const matcher = createGlossaryMatcher(indexItems);
+		const decorator = new FlashcardsGlossaryDecorator({
+			getMatcher: () => matcher,
+			onEnter: (ev) =>
+				enters.push({
+					key: ev.key,
+					matchedText: ev.matchedText,
+					element: ev.element,
+					inputType: ev.inputType,
+				}),
+			onLeave: (ev) =>
+				leaves.push({
+					key: ev.key,
+					matchedText: ev.matchedText,
+					element: ev.element,
+					inputType: ev.inputType,
+				}),
+			onActivate: (ev) =>
+				activates.push({
+					key: ev.key,
+					matchedText: ev.matchedText,
+					element: ev.element,
+					inputType: ev.inputType,
+				}),
+			now: () => clock,
+			rootDocument: dom.document,
+		});
+		decorator.updateIndex(indexItems);
+
+		try {
+			const rrSpans = Array.from(
+				dom.document.querySelectorAll<HTMLElement>(`#li-rr span[${DOM_DECORATED_ATTR}="1"]`),
+			);
+			assert.equal(rrSpans.length, 2);
+			const [seg1, seg2] = rrSpans as [HTMLElement, HTMLElement];
+
+			// Single tabindex="0" on first non-whitespace segment
+			assert.equal(seg1.getAttribute("tabindex"), "0");
+			assert.equal(seg2.getAttribute("tabindex"), null);
+
+			const wsTabbables = Array.from(
+				dom.document.querySelectorAll<HTMLElement>('#li-ws [tabindex="0"]'),
+			);
+			assert.equal(wsTabbables.length, 1, "Grouped match must have exactly 1 keyboard tab stop");
+			assert.equal(wsTabbables[0]!.textContent, "SBAR", "Tab stop must be on first non-whitespace segment");
+
+			// 1. Hover seg1 -> enters once with full matchedText & longest-non-ws anchor (seg2)
+			const over1 = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(over1, "pointerType", { value: "mouse" });
+			Object.defineProperty(over1, "buttons", { value: 0 });
+			seg1.dispatchEvent(over1);
+
+			assert.equal(enters.length, 1);
+			assert.equal(leaves.length, 0);
+			assert.equal(enters[0]!.key, "resist-righting-reflex");
+			assert.equal(enters[0]!.matchedText, "Resist the righting reflex");
+			assert.equal(enters[0]!.element, seg2, "Anchor must be longest non-whitespace segment in group");
+			assert.equal(seg1.getAttribute("data-cg-group-hover"), "1");
+			assert.equal(seg2.getAttribute("data-cg-group-hover"), "1");
+
+			// 2. Move pointer seg1 -> seg2 -> 0 leaves, 0 extra enters, highlight preserved
+			const out1To2 = new dom.Event("pointerout", { bubbles: true });
+			Object.defineProperty(out1To2, "relatedTarget", { value: seg2 });
+			seg1.dispatchEvent(out1To2);
+
+			const over2From1 = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(over2From1, "pointerType", { value: "mouse" });
+			Object.defineProperty(over2From1, "buttons", { value: 0 });
+			Object.defineProperty(over2From1, "relatedTarget", { value: seg1 });
+			seg2.dispatchEvent(over2From1);
+
+			assert.equal(enters.length, 1, "Moving across linked segments must not re-open tooltip");
+			assert.equal(leaves.length, 0, "Moving across linked segments must not fire onLeave");
+			assert.equal(seg1.getAttribute("data-cg-group-hover"), "1");
+			assert.equal(seg2.getAttribute("data-cg-group-hover"), "1");
+
+			// 3. Leave from seg2 to outside -> clears hover & removes data-cg-group-hover from both
+			const out2Outside = new dom.Event("pointerout", { bubbles: true });
+			Object.defineProperty(out2Outside, "relatedTarget", { value: dom.document.body });
+			seg2.dispatchEvent(out2Outside);
+
+			assert.equal(leaves.length, 1);
+			assert.equal(seg1.getAttribute("data-cg-group-hover"), null);
+			assert.equal(seg2.getAttribute("data-cg-group-hover"), null);
+
+			// 4. Focus + hover overlap: leaving hover while focused keeps data-cg-group-hover="1"
+			const overAgain = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(overAgain, "pointerType", { value: "mouse" });
+			Object.defineProperty(overAgain, "buttons", { value: 0 });
+			seg1.dispatchEvent(overAgain);
+
+			clock += 1000;
+			seg1.dispatchEvent(new dom.Event("focusin", { bubbles: true }));
+			assert.equal(seg1.getAttribute("data-cg-group-hover"), "1");
+			assert.equal(seg2.getAttribute("data-cg-group-hover"), "1");
+
+			const outWhileFocused = new dom.Event("pointerout", { bubbles: true });
+			Object.defineProperty(outWhileFocused, "relatedTarget", { value: dom.document.body });
+			seg1.dispatchEvent(outWhileFocused);
+			assert.equal(
+				seg1.getAttribute("data-cg-group-hover"),
+				"1",
+				"Clearing hover while group is keyboard-focused must keep group highlight",
+			);
+			assert.equal(seg2.getAttribute("data-cg-group-hover"), "1");
+
+			seg1.dispatchEvent(new dom.Event("focusout", { bubbles: true }));
+			assert.equal(seg1.getAttribute(GROUP_HOVER_ATTR), null);
+			assert.equal(seg2.getAttribute(GROUP_HOVER_ATTR), null);
+
+			// 4b. Reverse overlap: focus first, hover second, focusout must keep highlight until hover leaves
+			clock += 1000;
+			seg1.dispatchEvent(new dom.Event("focusin", { bubbles: true }));
+			const overWhileFocused2 = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(overWhileFocused2, "pointerType", { value: "mouse" });
+			Object.defineProperty(overWhileFocused2, "buttons", { value: 0 });
+			seg2.dispatchEvent(overWhileFocused2);
+			seg1.dispatchEvent(new dom.Event("focusout", { bubbles: true }));
+			assert.equal(
+				seg1.getAttribute(GROUP_HOVER_ATTR),
+				"1",
+				"Clearing focus while group is pointer-hovered must keep group highlight",
+			);
+			assert.equal(seg2.getAttribute(GROUP_HOVER_ATTR), "1");
+			const outAfterFocusOut = new dom.Event("pointerout", { bubbles: true });
+			Object.defineProperty(outAfterFocusOut, "relatedTarget", { value: dom.document.body });
+			seg2.dispatchEvent(outAfterFocusOut);
+			assert.equal(seg1.getAttribute(GROUP_HOVER_ATTR), null);
+			assert.equal(seg2.getAttribute(GROUP_HOVER_ATTR), null);
+
+			// 5. Touch pointerover must NOT set sticky data-cg-group-hover
+			const touchOver = new dom.Event("pointerover", { bubbles: true });
+			Object.defineProperty(touchOver, "pointerType", { value: "touch" });
+			Object.defineProperty(touchOver, "buttons", { value: 0 });
+			seg1.dispatchEvent(touchOver);
+			assert.equal(seg1.getAttribute(GROUP_HOVER_ATTR), null);
+			assert.equal(seg2.getAttribute(GROUP_HOVER_ATTR), null);
+
+			// Clean up touch hover before click check
+			const touchOut = new dom.Event("pointerout", { bubbles: true });
+			seg1.dispatchEvent(touchOut);
+
+			// 6. Click on 2nd segment activates with full matchedText & card context inside .fc-answer
+			seg2.dispatchEvent(new dom.Event("click", { bubbles: true }));
+			assert.equal(activates.length, 1);
+			assert.equal(activates[0]!.key, "resist-righting-reflex");
+			assert.equal(activates[0]!.matchedText, "Resist the righting reflex");
+			assert.equal(activates[0]!.element, seg2);
+			assert.equal(seg2.getAttribute(MATCHED_TEXT_ATTR), "Resist the righting reflex");
+			assert.ok(seg2.getAttribute(MATCH_GROUP_ATTR));
+			assert.ok(activates[0]!.element.closest(".fc-answer"), "Activated element must be inside .fc-answer");
+			assert.match(
+				extractCardContextFromElement(activates[0]!.element) ?? "",
+				/Resist the righting reflex/,
+			);
+		} finally {
+			decorator.dispose();
+		}
+	});
+});
+
+test("Trap 5: Hierarchical course-tag sub-tag ranking, parent-token leak prevention, 1-token parent, and Tier 2.5 root collapse", async () => {
+	await withDom(async (dom) => {
+		const tags = [
+			"Clinical Communication",
+			"Clinical Communication \u2013 B11",
+			"Clinical Communication \u2013 A8. Suggestive Communication",
+			"Clinical Communication \u2013 A8 Communication",
+			"Clinical Communication \u2013 E-health",
+			"Clinical Communication \u2013 A2",
+			"Biology",
+			"Biology \u2013 A2",
+		];
+		const entries = tags.map((courseTag, idx) =>
+			toIndexItem(
+				makeEntry({
+					slug: `entry-${idx}`,
+					term: `Concept${idx}`,
+					detailsByCourse: [
+						{ courseTag, markdown: `Detail for ${courseTag}`, updatedAt: "2026-04-01T10:00:00.000Z" },
+					],
+				}),
+			),
+		);
+		const known = collectKnownCourseTags(entries);
+
+		// 1. Multi-topic deck: base tag ranks #1, matched sub-tags stay secondary,
+		//    unmatched sub-tags (including parent-token-repeating "A8. Suggestive Communication") are excluded!
+		const set6 = matchCourseTagsFromTexts(["Clinical Comm - Set 6 (A2, A4, B11)"], known);
+		assert.equal(
+			set6[0],
+			"Clinical Communication",
+			"Base course tag must rank #1 for multi-topic abbreviated deck heading",
+		);
+		assert.ok(set6.includes("Clinical Communication \u2013 B11"), "Matched B11 sub-tag should remain secondary");
+		assert.ok(set6.includes("Clinical Communication \u2013 A2"), "Matched A2 sub-tag should remain secondary");
+		assert.equal(
+			set6.includes("Clinical Communication \u2013 A8. Suggestive Communication"),
+			false,
+			"Repeated parent token ('Communication') in sub-tag suffix must NOT leak a false match",
+		);
+		assert.equal(
+			set6.includes("Clinical Communication \u2013 E-health"),
+			false,
+			"Unrelated sub-tag E-health must NOT match Set 6",
+		);
+
+		// 1b. Parent-token filter guards (kills both false-positive and false-negative branches):
+		const fullParentSet6 = matchCourseTagsFromTexts(["Clinical Communication - Set 6 (A2, A4, B11)"], known);
+		assert.equal(
+			fullParentSet6.includes("Clinical Communication \u2013 A8 Communication"),
+			false,
+			"Sub-tag whose only 3+ char suffix token repeats parent ('Communication') must NOT falsely match full parent heading",
+		);
+		const abbrevSuggestive = matchCourseTagsFromTexts(["Clinical Comm - Suggestive"], known);
+		assert.ok(
+			abbrevSuggestive.includes("Clinical Communication \u2013 A8. Suggestive Communication"),
+			"Abbreviated parent + distinct suffix token ('Suggestive') must still match sub-tag",
+		);
+
+		// 2. Explicit full sub-tag heading still ranks the sub-tag #1
+		const explicitB11 = matchCourseTagsFromTexts(["Clinical Communication \u2013 B11"], known);
+		assert.equal(explicitB11[0], "Clinical Communication \u2013 B11");
+
+		// 3. Concise generic heading ("Communication") ranks base tag ahead of sub-tags
+		const conciseComm = matchCourseTagsFromTexts(["Communication"], known);
+		assert.equal(conciseComm[0], "Clinical Communication");
+
+		// 4. 1-token parent + 2-char suffix ("Biology - A2" and "Biology - Set 1 (A2)") matches both Biology and Biology – A2
+		const bioA2 = matchCourseTagsFromTexts(["Biology - A2"], known);
+		assert.ok(bioA2.includes("Biology"), "Biology - A2 must include parent Biology");
+		assert.ok(bioA2.includes("Biology \u2013 A2"), "Biology - A2 must include Biology – A2");
+
+		const bioSetA2 = matchCourseTagsFromTexts(["Biology - Set 1 (A2)"], known);
+		assert.equal(bioSetA2[0], "Biology", "Multi-topic 1-token parent heading must rank parent #1");
+		assert.ok(
+			bioSetA2.includes("Biology \u2013 A2"),
+			"1-token parent sub-tag Biology – A2 must qualify in Step 3 when suffix matches",
+		);
+
+		const bioReviewOnly = matchCourseTagsFromTexts(["Biology Review"], known);
+		assert.deepEqual(
+			bioReviewOnly,
+			["Biology"],
+			"1-token parent heading without sub-tag suffix must exclude Biology – A2",
+		);
+
+		// 4b. 1-token parent guard: unrelated heading sharing only suffix must NOT match,
+		//     and inflected 1-token parent in Step 3 must still rank base tag #1 ahead of sub-tag!
+		const bioReviewKnown = collectKnownCourseTags([
+			toIndexItem(
+				makeEntry({
+					slug: "bio-root",
+					term: "Mitosis",
+					detailsByCourse: [{ courseTag: "Biology", markdown: "Root", updatedAt: "2026-04-01T10:00:00.000Z" }],
+				}),
+			),
+			toIndexItem(
+				makeEntry({
+					slug: "bio-rev",
+					term: "Meiosis",
+					detailsByCourse: [
+						{ courseTag: "Biology \u2013 Review", markdown: "Sub", updatedAt: "2026-04-01T10:00:00.000Z" },
+					],
+				}),
+			),
+			toIndexItem(
+				makeEntry({
+					slug: "chem-root",
+					term: "Covalent",
+					detailsByCourse: [{ courseTag: "Chemistry", markdown: "Root", updatedAt: "2026-04-01T10:00:00.000Z" }],
+				}),
+			),
+		]);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Physics Review"], bioReviewKnown),
+			[],
+			"Unrelated heading matching only sub-tag suffix must NOT falsely match Biology – Review",
+		);
+		assert.deepEqual(
+			matchCourseTagsFromTexts(["Chemistry Review"], bioReviewKnown),
+			["Chemistry"],
+			"Chemistry Review must match only Chemistry and never leak Biology – Review",
+		);
+		const inflectedBioA2 = matchCourseTagsFromTexts(["Biological - Set 1 (A2)"], known);
+		assert.deepEqual(
+			inflectedBioA2,
+			["Biology", "Biology \u2013 A2"],
+			"Inflected 1-token parent must rank base tag Biology #1 ahead of Biology – A2",
+		);
+
+		// 5. Tier 2.5 root-course collapse: multi-deck single-course library with sub-tags resolves root course
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row"><span class="fc-tree-label">Clinical Comm - Set 1 (A2)</span></div>
+					<div class="fc-tree-row"><span class="fc-tree-label">Clinical Communication \u2013 B11</span></div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-01] Interview structure</h2>
+				<div class="fc-answer"><p>Concept0</p></div>
+			</div>
+		`;
+		const singleRootAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(singleRootAnswer, known),
+			["Clinical Communication"],
+			"Tier 2.5 must collapse hierarchical sub-tags to sole root course",
+		);
+
+		// 6. Tier 2.5 mixed-course library still returns []
+		dom.document.body.innerHTML = `
+			<div class="fc-root fc-library">
+				<div class="fc-tree">
+					<div class="fc-tree-row"><span class="fc-tree-label">Clinical Comm - Set 1 (A2)</span></div>
+					<div class="fc-tree-row"><span class="fc-tree-label">Biology - A2</span></div>
+				</div>
+			</div>
+			<div class="fc-root fc-review-surface">
+				<h2 class="fc-review-title">[T01-01] Mixed card</h2>
+				<div class="fc-answer"><p>Concept0</p></div>
+			</div>
+		`;
+		const mixedRootAnswer = dom.document.querySelector<HTMLElement>(".fc-review-surface .fc-answer")!;
+		assert.deepEqual(
+			inferCourseTagsForAnswer(mixedRootAnswer, known),
+			[],
+			"Tier 2.5 mixed-course library must still return []",
+		);
 	});
 });

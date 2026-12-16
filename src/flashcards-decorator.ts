@@ -22,12 +22,38 @@ export const FLASHCARDS_DECORATOR_SCOPE: PluginInlineDecoratorScope = "practice:
 export const DOM_DECORATED_ATTR = "data-cg-dom-decorated";
 export const COURSE_TAGS_ATTR = "data-cg-course-tags";
 export const GLOSSARY_SLUG_ATTR = "data-glossary-slug";
+export const MATCH_GROUP_ATTR = "data-cg-match-group";
+export const MATCHED_TEXT_ATTR = "data-cg-matched-text";
+export const GROUP_HOVER_ATTR = "data-cg-group-hover";
 
-const SHOW_TEXT_FILTER = 4; // NodeFilter.SHOW_TEXT (numeric for linkedom/SSR compatibility)
 const POINTER_FOCUS_SUPPRESSION_MS = 300;
-const MAX_DECORATIONS_PER_TEXT_NODE = 200;
+const MAX_DECORATIONS_PER_RUN = 200;
+const MATCH_GROUP_ID_RE = /^\d+$/;
+const HIERARCHICAL_SUBTAG_SEP_RE = /^(?:\s*[\u2013\u2014\-:|/]\s+|:\s+)(.+)$/;
 
 const GENERIC_COURSE_TAGS_FOLDED: ReadonlySet<string> = new Set(["general", "knowledge graph"]);
+
+const TRANSPARENT_INLINE_TAGS: ReadonlySet<string> = new Set([
+	"strong",
+	"b",
+	"em",
+	"i",
+	"u",
+	"s",
+	"del",
+	"ins",
+	"mark",
+	"small",
+	"abbr",
+	"cite",
+	"q",
+	"dfn",
+	"time",
+	"var",
+	"bdi",
+	"bdo",
+	"span",
+]);
 
 const SKIP_ELEMENT_TAGS: ReadonlySet<string> = new Set([
 	"code",
@@ -54,6 +80,10 @@ export interface KnownCourseTag {
 	readonly raw: string;
 	readonly folded: string;
 	readonly tokens: readonly string[];
+	readonly parentFolded?: string;
+	readonly parentRaw?: string;
+	readonly suffixFolded?: string;
+	readonly distinctSuffixTokens?: readonly string[];
 }
 
 export interface FlashcardsDecoratorDeps {
@@ -147,7 +177,39 @@ export function collectKnownCourseTags(entries: readonly GlossaryIndexItem[]): K
 			byFolded.set(folded, { raw: cleaned, folded, tokens });
 		}
 	}
-	return Array.from(byFolded.values());
+
+	const allBase = Array.from(byFolded.values());
+	return allBase.map((tag) => {
+		let rootParent: KnownCourseTag | undefined;
+		let rootSuffixFolded: string | undefined;
+		for (const candidate of allBase) {
+			if (candidate.folded === tag.folded || candidate.folded.length >= tag.folded.length) continue;
+			if (!tag.folded.startsWith(candidate.folded)) continue;
+			const remainder = tag.folded.slice(candidate.folded.length);
+			const sepMatch = HIERARCHICAL_SUBTAG_SEP_RE.exec(remainder);
+			if (!sepMatch) continue;
+			const suffix = sepMatch[1]!.trim();
+			if (!suffix) continue;
+			if (!rootParent || candidate.folded.length < rootParent.folded.length) {
+				rootParent = candidate;
+				rootSuffixFolded = suffix;
+			}
+		}
+		if (!rootParent || !rootSuffixFolded) {
+			return tag;
+		}
+		const rawSuffixTokens = extractSignificantTokens(rootSuffixFolded);
+		const distinctSuffixTokens = rawSuffixTokens.filter(
+			(st) => !rootParent!.tokens.some((pt) => tokensMatch(pt, st)),
+		);
+		return {
+			...tag,
+			parentFolded: rootParent.folded,
+			parentRaw: rootParent.raw,
+			suffixFolded: rootSuffixFolded,
+			distinctSuffixTokens,
+		};
+	});
 }
 
 /**
@@ -160,6 +222,10 @@ export function matchCourseTagsFromTexts(
 ): string[] {
 	if (texts.length === 0 || knownTags.length === 0) return [];
 
+	const knownByFolded = new Map<string, KnownCourseTag>();
+	for (const tag of knownTags) {
+		knownByFolded.set(tag.folded, tag);
+	}
 	const scored = new Map<string, { raw: string; score: number }>();
 
 	for (const rawText of texts) {
@@ -184,7 +250,7 @@ export function matchCourseTagsFromTexts(
 				headingTokens.length >= 1 &&
 				containsWholeSubstring(tag.folded, foldedHeading)
 			) {
-				score = Math.max(score, 220 + foldedHeading.length);
+				score = Math.max(score, (tag.parentFolded ? 210 : 220) + foldedHeading.length);
 			}
 
 			// 3. Significant token / inflectional prefix overlap (+ bounded 4+ char abbreviation for multi-token tags)
@@ -218,8 +284,31 @@ export function matchCourseTagsFromTexts(
 					}
 				}
 				const totalOverlap = strictOverlap + abbrevOverlap;
-				if (totalOverlap >= 2) {
-					score = Math.max(score, 200 + strictOverlap * 10 + abbrevOverlap * 6);
+
+				if (tag.parentFolded) {
+					const suffixMatched =
+						tag.distinctSuffixTokens && tag.distinctSuffixTokens.length > 0
+							? tag.distinctSuffixTokens.every((st) =>
+									headingTokens.some((ht) => tokensMatch(st, ht)),
+								)
+							: Boolean(tag.suffixFolded && containsWholeSubstring(foldedHeading, tag.suffixFolded));
+					if (suffixMatched) {
+						const parent = knownByFolded.get(tag.parentFolded);
+						const isSingleTokenParent = parent !== undefined && parent.tokens.length === 1;
+						const singleTokenParentMatch =
+							isSingleTokenParent &&
+							parent.tokens[0]!.length >= 5 &&
+							headingTokens.some((ht) => tokensMatch(parent.tokens[0]!, ht));
+						if (totalOverlap >= 2 || singleTokenParentMatch) {
+							const subTagScore = isSingleTokenParent
+								? Math.min(119, 110 + strictOverlap * 4 + abbrevOverlap * 2)
+								: Math.min(219, 190 + strictOverlap * 4 + abbrevOverlap * 2);
+							score = Math.max(score, subTagScore);
+						}
+					}
+				} else if (totalOverlap >= 2) {
+					const baseScore = totalOverlap === tag.tokens.length ? 220 : 200;
+					score = Math.max(score, baseScore + strictOverlap * 10 + abbrevOverlap * 6);
 				} else if (strictOverlap === 1 && tag.tokens.length === 1 && tag.tokens[0]!.length >= 5) {
 					score = Math.max(score, 120 + tag.tokens[0]!.length);
 				}
@@ -416,10 +505,14 @@ export function inferCourseTagsForAnswer(
 		if (libraryMatch.length > 0) return libraryMatch;
 
 		// Tier 2.5: Unambiguous visible `.fc-library` deck-row fallback
-		// (only when every visible deck row resolves to the same single courseTag)
+		// (only when every visible deck row resolves to the same single root courseTag)
 		const visibleDeckLabels = collectVisibleDeckLabels(library);
 		if (visibleDeckLabels.length > 0) {
-			const distinctTags = new Set<string>();
+			const byRaw = new Map<string, KnownCourseTag>();
+			for (const tag of knownTags) {
+				byRaw.set(tag.raw, tag);
+			}
+			const distinctRoots = new Set<string>();
 			let allMatched = true;
 			for (const label of visibleDeckLabels) {
 				const matched = matchCourseTagsFromTexts([label], knownTags);
@@ -427,13 +520,13 @@ export function inferCourseTagsForAnswer(
 					allMatched = false;
 					break;
 				}
-				for (const tag of matched) {
-					distinctTags.add(tag);
-				}
-				if (distinctTags.size > 1) break;
+				const topTag = matched[0]!;
+				const rootTag = byRaw.get(topTag)?.parentRaw ?? topTag;
+				distinctRoots.add(rootTag);
+				if (distinctRoots.size > 1) break;
 			}
-			if (allMatched && distinctTags.size === 1) {
-				return Array.from(distinctTags);
+			if (allMatched && distinctRoots.size === 1) {
+				return Array.from(distinctRoots);
 			}
 		}
 	}
@@ -475,13 +568,85 @@ function isSkippedElement(el: Element): boolean {
 	return false;
 }
 
-function hasSkippedAncestor(textNode: Node, boundaryEl: HTMLElement): boolean {
-	let cur: Element | null = textNode.parentElement;
-	while (cur && cur !== boundaryEl) {
-		if (isSkippedElement(cur)) return true;
-		cur = cur.parentElement;
-	}
-	return false;
+interface RunTextSlice {
+	readonly node: Text;
+	readonly start: number;
+	readonly end: number;
+}
+
+interface InlineRun {
+	readonly text: string;
+	readonly slices: readonly RunTextSlice[];
+}
+
+interface NodeSlice {
+	readonly localStart: number;
+	readonly localEnd: number;
+	readonly key: string;
+	readonly groupId: string | null;
+	readonly matchedText: string | null;
+	readonly tabbable: boolean;
+}
+
+/**
+ * Partition descendant text nodes of `answerEl` into isolated inline text runs.
+ * Transparent formatting elements (`strong`, `em`, `span`, etc.) flow across one run
+ * without flushing; skipped subtrees (`code`, `a`, `.katex`, etc.) and all block/void/non-allowlisted
+ * elements (including `sub`/`sup`, `br`, `li`) act as hard run boundaries.
+ */
+function collectInlineRuns(answerEl: HTMLElement): InlineRun[] {
+	const runs: InlineRun[] = [];
+	let currentSlices: RunTextSlice[] = [];
+	let currentChunks: string[] = [];
+	let currentLen = 0;
+
+	const flush = () => {
+		if (currentSlices.length === 0) return;
+		const text = currentChunks.join("");
+		if (text.trim().length > 0) {
+			runs.push({ text, slices: currentSlices });
+		}
+		currentSlices = [];
+		currentChunks = [];
+		currentLen = 0;
+	};
+
+	const walkChildren = (parent: Node) => {
+		const children = parent.childNodes;
+		for (let i = 0; i < children.length; i++) {
+			const child = children[i]!;
+			const nt = child.nodeType;
+			if (nt === 8) continue;
+			if (nt === 3) {
+				const value = child.nodeValue ?? "";
+				if (value.length === 0) continue;
+				const start = currentLen;
+				const end = start + value.length;
+				currentSlices.push({ node: child as Text, start, end });
+				currentChunks.push(value);
+				currentLen = end;
+				continue;
+			}
+			if (nt === 1) {
+				const el = child as Element;
+				if (isSkippedElement(el)) {
+					flush();
+					continue;
+				}
+				if (TRANSPARENT_INLINE_TAGS.has(el.tagName.toLowerCase())) {
+					walkChildren(el);
+				} else {
+					flush();
+					walkChildren(el);
+					flush();
+				}
+			}
+		}
+	};
+
+	walkChildren(answerEl);
+	flush();
+	return runs;
 }
 
 /**
@@ -577,9 +742,12 @@ export class FlashcardsGlossaryDecorator {
 	private readonly trackedAnswers = new Set<HTMLElement>();
 	private readonly answerState = new WeakMap<HTMLElement, AnswerDecorationState>();
 
+	private nextMatchGroupId = 0;
 	private hoveredSpan: HTMLElement | null = null;
+	private hoveredGroupSpans: HTMLElement[] = [];
 	private hoveredInput: PluginInlineDecoratorEvent["inputType"] = "mouse";
 	private focusedSpan: HTMLElement | null = null;
+	private focusedGroupSpans: HTMLElement[] = [];
 	private pointerDownActive = false;
 	private lastPointerInteractionAt = -Infinity;
 	private lastPointerType: "mouse" | "pen" | "touch" = "mouse";
@@ -759,61 +927,139 @@ export class FlashcardsGlossaryDecorator {
 
 			unwrapElement(answerEl);
 
-			// Collect eligible text nodes first (never mutate DOM while advancing TreeWalker)
-			const textNodes: Text[] = [];
-			const walker = doc.createTreeWalker(answerEl, SHOW_TEXT_FILTER);
-			let node: Node | null;
-			while ((node = walker.nextNode()) !== null) {
-				const value = node.nodeValue;
-				if (!value || !value.trim()) continue;
-				if (hasSkippedAncestor(node, answerEl)) continue;
-				textNodes.push(node as Text);
-			}
+			// Collect isolated inline text runs first (never mutate DOM while traversing)
+			const runs = collectInlineRuns(answerEl);
+			const slicesByNode = new Map<Text, NodeSlice[]>();
 
-			for (const textNode of textNodes) {
-				const parent = textNode.parentNode;
-				if (!parent) continue;
-				const text = textNode.nodeValue ?? "";
-				const ranges = matcher.matchText(text, matchContext);
+			for (const run of runs) {
+				const ranges = matcher.matchText(run.text, matchContext);
 				if (ranges.length === 0) continue;
 
-				const frag = doc.createDocumentFragment();
 				let cursor = 0;
-				let countForNode = 0;
+				let countForRun = 0;
 
 				for (const range of ranges) {
-					if (countForNode >= MAX_DECORATIONS_PER_TEXT_NODE) break;
+					if (countForRun >= MAX_DECORATIONS_PER_RUN) break;
 					if (
 						range.start < cursor ||
 						range.end <= range.start ||
-						range.end > text.length ||
+						range.end > run.text.length ||
 						!range.key
 					) {
 						continue;
 					}
-					if (range.start > cursor) {
-						frag.appendChild(doc.createTextNode(text.slice(cursor, range.start)));
+
+					const overlapping: Array<{
+						slice: RunTextSlice;
+						localStart: number;
+						localEnd: number;
+						text: string;
+					}> = [];
+					for (let i = 0; i < run.slices.length; i++) {
+						const s = run.slices[i]!;
+						if (s.end <= range.start) continue;
+						if (s.start >= range.end) break;
+						const localStart = Math.max(range.start, s.start) - s.start;
+						const localEnd = Math.min(range.end, s.end) - s.start;
+						if (localEnd <= localStart) continue;
+						const nodeText = s.node.nodeValue ?? "";
+						overlapping.push({
+							slice: s,
+							localStart,
+							localEnd,
+							text: nodeText.slice(localStart, localEnd),
+						});
+					}
+					if (overlapping.length === 0) continue;
+
+					if (overlapping.length === 1) {
+						const only = overlapping[0]!;
+						let list = slicesByNode.get(only.slice.node);
+						if (!list) {
+							list = [];
+							slicesByNode.set(only.slice.node, list);
+						}
+						list.push({
+							localStart: only.localStart,
+							localEnd: only.localEnd,
+							key: range.key,
+							groupId: null,
+							matchedText: null,
+							tabbable: true,
+						});
+					} else {
+						const groupId = String(++this.nextMatchGroupId);
+						const fullMatchedText = run.text.slice(range.start, range.end);
+						let tabbableIdx = overlapping.findIndex((o) => o.text.trim().length > 0);
+						if (tabbableIdx < 0) tabbableIdx = 0;
+						for (let j = 0; j < overlapping.length; j++) {
+							const seg = overlapping[j]!;
+							let list = slicesByNode.get(seg.slice.node);
+							if (!list) {
+								list = [];
+								slicesByNode.set(seg.slice.node, list);
+							}
+							list.push({
+								localStart: seg.localStart,
+								localEnd: seg.localEnd,
+								key: range.key,
+								groupId,
+								matchedText: fullMatchedText,
+								tabbable: j === tabbableIdx,
+							});
+						}
+					}
+
+					cursor = range.end;
+					countForRun++;
+				}
+			}
+
+			for (const [textNode, nodeSlices] of slicesByNode.entries()) {
+				const parent = textNode.parentNode;
+				if (!parent) continue;
+				const text = textNode.nodeValue ?? "";
+				nodeSlices.sort((a, b) => a.localStart - b.localStart);
+
+				const frag = doc.createDocumentFragment();
+				let cursor = 0;
+				let emittedForNode = 0;
+
+				for (const ns of nodeSlices) {
+					if (ns.localStart < cursor || ns.localEnd <= ns.localStart || ns.localEnd > text.length) {
+						continue;
+					}
+					if (ns.localStart > cursor) {
+						frag.appendChild(doc.createTextNode(text.slice(cursor, ns.localStart)));
 					}
 					const span = doc.createElement("span");
 					span.className = INLINE_DECORATOR_CLASS;
 					span.setAttribute("data-plugin-decorator", GLOSSARY_DECORATOR_QUALIFIED_ID);
-					span.setAttribute("data-decorator-key", range.key);
+					span.setAttribute("data-decorator-key", ns.key);
 					span.setAttribute("data-decorator-scope", FLASHCARDS_DECORATOR_SCOPE);
-					span.setAttribute(GLOSSARY_SLUG_ATTR, range.key);
+					span.setAttribute(GLOSSARY_SLUG_ATTR, ns.key);
 					span.setAttribute(DOM_DECORATED_ATTR, "1");
-					span.setAttribute("tabindex", "0");
+					if (ns.tabbable) {
+						span.setAttribute("tabindex", "0");
+					}
 					if (serializedCourseTags) {
 						span.setAttribute(COURSE_TAGS_ATTR, serializedCourseTags);
 					}
-					span.textContent = text.slice(range.start, range.end);
+					if (ns.groupId !== null) {
+						span.setAttribute(MATCH_GROUP_ATTR, ns.groupId);
+					}
+					if (ns.matchedText !== null) {
+						span.setAttribute(MATCHED_TEXT_ATTR, ns.matchedText);
+					}
+					span.textContent = text.slice(ns.localStart, ns.localEnd);
 					frag.appendChild(span);
 
-					cursor = range.end;
-					countForNode++;
+					cursor = ns.localEnd;
+					emittedForNode++;
 					createdSpans++;
 				}
 
-				if (countForNode === 0) continue;
+				if (emittedForNode === 0) continue;
 				if (cursor < text.length) {
 					frag.appendChild(doc.createTextNode(text.slice(cursor)));
 				}
@@ -855,6 +1101,50 @@ export class FlashcardsGlossaryDecorator {
 		return span;
 	}
 
+	private getMatchGroupKey(span: HTMLElement): string | null {
+		const val = span.getAttribute(MATCH_GROUP_ATTR);
+		return val && MATCH_GROUP_ID_RE.test(val) ? val : null;
+	}
+
+	private isSameMatch(a: HTMLElement | null, b: HTMLElement | null): boolean {
+		if (!a || !b) return false;
+		if (a === b) return true;
+		const groupA = this.getMatchGroupKey(a);
+		if (!groupA) return false;
+		const groupB = this.getMatchGroupKey(b);
+		if (groupA !== groupB) return false;
+		const answerA = typeof a.closest === "function" ? a.closest(".fc-answer") : null;
+		const answerB = typeof b.closest === "function" ? b.closest(".fc-answer") : null;
+		return answerA !== null && answerA === answerB;
+	}
+
+	private getGroupSpans(span: HTMLElement): HTMLElement[] {
+		const groupId = this.getMatchGroupKey(span);
+		if (!groupId) return [span];
+		const answer = typeof span.closest === "function" ? span.closest(".fc-answer") : null;
+		if (!answer) return [span];
+		const matches = answer.querySelectorAll<HTMLElement>(
+			`span[${DOM_DECORATED_ATTR}="1"][${MATCH_GROUP_ATTR}="${groupId}"]`,
+		);
+		return matches.length > 0 ? Array.from(matches) : [span];
+	}
+
+	private resolveGroupAnchor(span: HTMLElement): HTMLElement {
+		const groupSpans = this.getGroupSpans(span);
+		if (groupSpans.length <= 1) return span;
+		let best = groupSpans[0]!;
+		let bestLen = (best.textContent ?? "").trim().length;
+		for (let i = 1; i < groupSpans.length; i++) {
+			const candidate = groupSpans[i]!;
+			const len = (candidate.textContent ?? "").trim().length;
+			if (len > bestLen) {
+				best = candidate;
+				bestLen = len;
+			}
+		}
+		return best;
+	}
+
 	private buildEventPayload(
 		span: HTMLElement,
 		inputType: PluginInlineDecoratorEvent["inputType"],
@@ -863,11 +1153,13 @@ export class FlashcardsGlossaryDecorator {
 			span.getAttribute("data-decorator-key") || span.getAttribute(GLOSSARY_SLUG_ATTR) || "";
 		if (!key) return null;
 		const courseTags = parseStoredCourseTags(span);
+		const anchor = this.resolveGroupAnchor(span);
+		const matchedText = span.getAttribute(MATCHED_TEXT_ATTR) || span.textContent || "";
 		return {
 			detail: {
-				element: span,
+				element: anchor,
 				key,
-				matchedText: span.textContent ?? "",
+				matchedText,
 				scope: FLASHCARDS_DECORATOR_SCOPE,
 				inputType,
 			},
@@ -879,7 +1171,14 @@ export class FlashcardsGlossaryDecorator {
 		if (!this.hoveredSpan) return;
 		const span = this.hoveredSpan;
 		const input = this.hoveredInput;
+		const prevGroup = this.hoveredGroupSpans;
 		this.hoveredSpan = null;
+		this.hoveredGroupSpans = [];
+		for (const s of prevGroup) {
+			if (!this.focusedGroupSpans.includes(s)) {
+				s.removeAttribute(GROUP_HOVER_ATTR);
+			}
+		}
 		const payload = this.buildEventPayload(span, input);
 		if (payload) {
 			this.deps.onLeave(payload.detail);
@@ -889,7 +1188,14 @@ export class FlashcardsGlossaryDecorator {
 	private clearFocus(): void {
 		if (!this.focusedSpan) return;
 		const span = this.focusedSpan;
+		const prevGroup = this.focusedGroupSpans;
 		this.focusedSpan = null;
+		this.focusedGroupSpans = [];
+		for (const s of prevGroup) {
+			if (!this.hoveredGroupSpans.includes(s)) {
+				s.removeAttribute(GROUP_HOVER_ATTR);
+			}
+		}
 		const payload = this.buildEventPayload(span, "keyboard");
 		if (payload) {
 			this.deps.onLeave(payload.detail);
@@ -989,11 +1295,15 @@ export class FlashcardsGlossaryDecorator {
 			return;
 		}
 		const span = this.findDecoratedSpan(event.target);
-		if (!span || span === this.hoveredSpan) return;
+		if (!span) return;
+		if (this.isSameMatch(span, this.hoveredSpan)) {
+			this.hoveredSpan = span;
+			return;
+		}
 		const related = targetElement((event as MouseEvent).relatedTarget);
 		if (related && span.contains(related)) return;
 
-		if (this.hoveredSpan && this.hoveredSpan !== span) {
+		if (this.hoveredSpan) {
 			this.clearHover();
 		}
 		const inputType =
@@ -1004,15 +1314,30 @@ export class FlashcardsGlossaryDecorator {
 		if (!payload) return;
 		this.hoveredSpan = span;
 		this.hoveredInput = inputType;
+		if (inputType !== "touch") {
+			const groupSpans = this.getGroupSpans(span);
+			if (groupSpans.length > 1) {
+				this.hoveredGroupSpans = groupSpans;
+				for (const s of groupSpans) {
+					s.setAttribute(GROUP_HOVER_ATTR, "1");
+				}
+			} else {
+				this.hoveredGroupSpans = [];
+			}
+		} else {
+			this.hoveredGroupSpans = [];
+		}
 		this.deps.onEnter(payload.detail, payload.context);
 	};
 
 	private readonly onPointerLeaveDelegated = (event: Event) => {
 		if (this.disposed) return;
 		const span = this.findDecoratedSpan(event.target);
-		if (!span || span !== this.hoveredSpan) return;
+		if (!span || !this.isSameMatch(span, this.hoveredSpan)) return;
 		const related = targetElement((event as MouseEvent).relatedTarget);
 		if (related && span.contains(related)) return;
+		const relatedSpan = related ? this.findDecoratedSpan(related) : null;
+		if (relatedSpan && this.isSameMatch(span, relatedSpan)) return;
 		this.clearHover();
 	};
 
@@ -1026,19 +1351,35 @@ export class FlashcardsGlossaryDecorator {
 		) {
 			return;
 		}
-		if (this.focusedSpan && this.focusedSpan !== span) {
+		if (this.isSameMatch(span, this.focusedSpan)) {
+			this.focusedSpan = span;
+			return;
+		}
+		if (this.focusedSpan) {
 			this.clearFocus();
 		}
 		const payload = this.buildEventPayload(span, "keyboard");
 		if (!payload) return;
 		this.focusedSpan = span;
+		const groupSpans = this.getGroupSpans(span);
+		if (groupSpans.length > 1) {
+			this.focusedGroupSpans = groupSpans;
+			for (const s of groupSpans) {
+				s.setAttribute(GROUP_HOVER_ATTR, "1");
+			}
+		} else {
+			this.focusedGroupSpans = [];
+		}
 		this.deps.onEnter(payload.detail, payload.context);
 	};
 
 	private readonly onFocusOut = (event: Event) => {
 		if (this.disposed) return;
 		const span = this.findDecoratedSpan(event.target);
-		if (!span || span !== this.focusedSpan) return;
+		if (!span || !this.isSameMatch(span, this.focusedSpan)) return;
+		const related = targetElement((event as FocusEvent).relatedTarget);
+		const relatedSpan = related ? this.findDecoratedSpan(related) : null;
+		if (relatedSpan && this.isSameMatch(span, relatedSpan)) return;
 		this.clearFocus();
 	};
 
